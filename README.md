@@ -2,7 +2,7 @@
 
 A lightweight, keyboard-driven TUI resource monitor plugin for **Superlogical Rex** on macOS.
 
-Instead of showing a generic system-wide process list, `rex-resources` maps OS process trees directly to your local Rex sessions and terminal panes, aggregates CPU and RSS memory without double counting, lets you drill into each pane's process hierarchy, and jumps straight to any pane.
+Instead of showing a generic system-wide process list, `rex-resources` maps OS process trees directly to your local Rex sessions, tabs, and terminal panes, aggregates CPU and RSS memory without double counting, lets you drill into each pane's process hierarchy, and jumps straight to any pane.
 
 > **Discovery:** Tag releases and repositories with the GitHub topic `rex-plugin`.
 
@@ -20,32 +20,66 @@ Panes  Tabs  Sessions  │  Rex: 2s · 3t · 4p · 9 proc · CPU 148% · RSS 1.4
 j/k nav · Enter jump · Space tree · Tab view · c/m/n/r sort · / filter · p pause · ? help · q quit  1s · live
 ```
 
+When a pane's metadata fails or a snapshot is incomplete/stale, `rex-resources` marks unavailable rows as `n/a` and incomplete aggregates with `*` rather than presenting misleading totals:
+
+```text
+Panes  Tabs  Sessions  │  Rex: 2s · 3t · 4p · 7* proc · CPU 148%* · RSS 1.4 GiB*
+  alpha         Tab 2 (…b222)     broken [n/a]         (unavailable)         n/a            n/a    n/a
+⚠ terminal.process failed for block:…: denied                                          1s · partial (1)
+```
+
 ## Features
 
 - **Rex-aware attribution:** Discovers local Rex sessions, windows, tiled/floating layers, and detached terminal blocks via the official `rex` CLI and Lua control API (`session.attach_all`, `session.view`, `session.list_blocks`, `com.superlogical.terminal.process`).
-- **Accurate process trees:** Builds parent-child trees using `sysinfo`, prevents double counting across overlapping subtrees (deepest/most-specific pane root wins), and guards against PID reuse using both `(pid, start_time)` tracking and executable name validation.
-- **Self-exclusion:** Automatically excludes its own Rex pane (`REX_BLOCK`) and its own PID subtree (including short-lived `rex` helper calls).
+- **Event-driven persistent watcher:** Keeps one persistent `rex do --all` watcher open with cached terminal titles and debounced structural updates instead of spawning a new CLI subprocess every few seconds.
+- **Accurate process trees:** Builds parent-child trees using `sysinfo` on a background sampler thread, prevents double counting across overlapping subtrees (deepest/most-specific pane root wins), and guards against PID reuse using both `(pid, start_time)` tracking and executable name validation across partial/failed snapshots.
+- **Self-exclusion:** Automatically excludes its own Rex pane (`REX_BLOCK`) and its own PID subtree (including helper `rex` processes).
 - **Three views + expandable trees:** Switch between **Panes** (with visible **Tab** column), **Tabs** (aggregated by window), and **Sessions** with `Tab`, and expand any session or tab into panes and hierarchical process trees with `Space`.
-- **Honest discovery & attribution states:** Preserves partial Rex API errors in the status bar (`partial (N)`), merges the union of `session.list_blocks` and `session.view`, and displays `n/a` (never `0.0%` / `0 B`) when process attribution is unavailable or a reused PID is rejected.
+- **Honest discovery & attribution states:** Preserves partial Rex API errors in the status bar (`partial (N)`), merges the union of `session.list_blocks` and `session.view`, retains PID reuse protection until an authoritative complete snapshot confirms removal, displays `n/a` when attribution fails, and suffixes incomplete aggregates with `*`.
 - **Responsive, theme-safe TUI:** Adapts cleanly across wide, medium (14" laptop floating panes), and narrow splits. Uses terminal default background and semantic ANSI colors for readability in both light and dark themes.
-- **Zero-daemon Lua plugin:** Adds **Resources: Open Monitor** to the Rex command palette, opens in a floating terminal layer, reuses an existing monitor instead of creating duplicates, and requires no background daemon.
+- **Zero-daemon Lua plugin with 4-state toggle:** Adds **Resources: Open Monitor** to the Rex command palette, opens in a floating terminal layer, prevents duplicates, toggles open/focus/minimize/restore cleanly, and suspends polling/sampling while hidden.
 - **Stable UX:** Selection, expansion state, and scroll offset follow stable IDs (`session_id`, `block_id`, `(block_id, pid, start_time)`) rather than row indices.
 
 ## Metric Semantics
 
-- **CPU% convention:** Process, pane, and session CPU values use the single-core percentage convention (`100% = 1 logical core`). Multi-core workloads can exceed `100%` (up to `N × 100%` on an `N`-core Mac). Header `Sys CPU` reports host-wide utilization on a `0–100%` scale.
+- **CPU% convention:** Process, pane, tab, and session CPU values use the single-core percentage convention (`100% = 1 logical core`). Multi-core workloads can exceed `100%` (up to `N × 100%` on an `N`-core Mac). Header `Sys CPU` reports host-wide utilization on a `0–100%` scale.
 - **RSS vs physical memory:** Aggregated **RSS** sums Resident Set Size across each unique attributed process. Shared memory pages are not deduplicated across processes, so summed RSS can exceed true private physical RAM consumption (`Sys Mem` reflects OS-wide memory usage reported by `sysinfo`).
+- **`n/a` vs `0`:** `n/a` means metrics are unavailable (failed RPC, missing root process, rejected reused PID, or empty session/tab under an incomplete snapshot). `0.0%` / `0 B` is only shown for verified exited or truly empty complete scopes.
+- **`*` (partial aggregate):** Shown on CPU, RSS, and process counts whenever at least one contributing pane is unavailable, topology discovery is incomplete, or the Rex connection is stale.
 - **Detached/reparented processes:** Daemons and background jobs reparented away from a terminal's process tree (for example to `launchd` / PID 1) can no longer be reliably attributed to a pane and are intentionally excluded.
 
 ## Installation
 
 ### Prerequisites
 
-- macOS (Apple Silicon or Intel)
-- Rust toolchain (`cargo`)
+- macOS (Apple Silicon `arm64` or Intel `x86_64`)
 - Superlogical Rex 1.0+
+- Rust toolchain (`cargo`) — only required if building from source
 
-### 1. Build and install the binary
+### Option A: Prebuilt release binary (no Rust required)
+
+Download the archive for your architecture from the repository's [GitHub Releases](https://github.com/crizant/rex-resources/releases) page, verify its SHA-256 checksum, and install both the binary and Lua plugin:
+
+```sh
+VERSION="v0.1.0"
+ARCH="arm64" # use "x86_64" for Intel Macs
+PKG="rex-resources-${VERSION}-macos-${ARCH}"
+
+curl -fsSLO "https://github.com/crizant/rex-resources/releases/download/${VERSION}/${PKG}.tar.gz"
+curl -fsSLO "https://github.com/crizant/rex-resources/releases/download/${VERSION}/SHA256SUMS.txt"
+
+grep "${PKG}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf "${PKG}.tar.gz"
+
+mkdir -p ~/.local/bin ~/.config/rex
+cp "${PKG}/rex-resources" ~/.local/bin/
+chmod +x ~/.local/bin/rex-resources
+cp "${PKG}/rex-resources.lua" ~/.config/rex/rex-resources.lua
+```
+
+Ensure `~/.local/bin` is on your `PATH`, or pass `binary = "/full/path/to/rex-resources"` in your Lua setup (see below).
+
+### Option B: Build from source
 
 ```sh
 cargo install --path .
@@ -58,14 +92,14 @@ cargo build --release
 cp target/release/rex-resources ~/.local/bin/
 ```
 
-### 2. Install the Rex Lua plugin
-
-Copy [plugin/rex-resources.lua](plugin/rex-resources.lua) into Rex's configuration directory:
+Then copy the Lua plugin:
 
 ```sh
 mkdir -p ~/.config/rex
 cp plugin/rex-resources.lua ~/.config/rex/rex-resources.lua
 ```
+
+### Enable the Rex Lua plugin
 
 Load it from `~/.config/rex/init.lua`:
 
@@ -79,6 +113,7 @@ To configure a keyboard shortcut or custom options (all fields optional):
 require("rex-resources").setup({
   key = "alt+cmd+r",
   -- binary = "/path/to/rex-resources", -- defaults to "rex-resources" on PATH
+  -- label = "rex-resources",           -- block label used for duplicate detection
   -- bounds = { 0.08, 0.08, 0.84, 0.84 },
   -- args = { "--refresh-ms", "1000" },
 })
@@ -90,7 +125,18 @@ Validate and reload your Rex configuration:
 rex config check && rex config reload
 ```
 
-Open the Rex command palette and run **Resources: Open Monitor** (or press your configured shortcut).
+## Command Palette & Toggle Behavior
+
+Open the Rex command palette and run **Resources: Open Monitor** (action ID: `resources_open_monitor`), or press your configured shortcut:
+
+| Current monitor state | Behavior |
+| --- | --- |
+| Not running | Opens a new floating terminal layer (falls back to a new window if the session has no windows yet) |
+| Visible and focused | Minimizes the floating layer (or closes it if minimizing fails, e.g. last visible layer, or closes a tiled monitor pane) |
+| Hidden (`minimized`) | Restores the floating layer and focuses it |
+| Visible, not focused | Focuses the existing monitor (and queues `session.select` when switching from another session or tab) |
+
+While minimized, the persistent watcher skips periodic polling and the background `sysinfo` sampler pauses until the layer is restored (or receives focus again), keeping idle overhead near zero.
 
 ## Keyboard Shortcuts & Mouse
 
@@ -105,13 +151,13 @@ Open the Rex command palette and run **Resources: Open Monitor** (or press your 
 | `n` | Sort by name |
 | `r` | Reverse sort order |
 | `/` | Enter live filter mode (`Enter` keep, `Esc` clear) |
-| `p` | Pause or resume live refresh |
+| `p` | Pause or resume live refresh (stops both watcher and sampler) |
 | `?` | Toggle keyboard shortcuts & metrics help overlay |
 | `Esc` | Close help overlay or clear active filter |
 | `q` / `Ctrl+C` | Quit |
-| Mouse scroll / click | Scroll list, click **Panes** / **Sessions** tabs, select rows |
+| Mouse scroll / click | Scroll list, click **Panes** / **Tabs** / **Sessions**, select rows |
 
-> **Note on cross-session jumping:** Focusing a block in the same session works directly via `session.focus_block`. Switching the Rex GUI app to a *different* session from inside the TUI uses `client.perform` with `session.select`, which requires **Remote Control** to be enabled in Rex.app settings.
+> **Remote Control requirement for GUI navigation:** Focusing a block in the same session works directly via `session.focus_block`. Switching the Rex.app GUI to a *different* session or tab from inside the standalone TUI uses `client.perform` with `session.select`, which requires **Remote Control** to be enabled in Rex.app settings and an active local Rex.app window.
 
 ## CLI Options & Optional Configuration
 
@@ -140,7 +186,11 @@ Optional JSON configuration file at `$XDG_CONFIG_HOME/rex-resources/config.json`
 ## Uninstallation
 
 ```sh
+# If installed from source:
 cargo uninstall rex-resources
+# Or if installed from a prebuilt binary:
+rm -f ~/.local/bin/rex-resources
+
 rm -f ~/.config/rex/rex-resources.lua
 rm -rf ~/.config/rex-resources
 ```
@@ -149,21 +199,23 @@ Remove the `require("rex-resources")` line from `~/.config/rex/init.lua`, then r
 
 ## Architecture
 
-- `src/rex.rs`: Rex CLI discovery, batched single-connection Lua topology snapshot and jump scripts, background worker thread with interruptible subprocess shutdown.
-- `src/process.rs`: Targeted `sysinfo` OS sampling (CPU + RAM only) and cycle-safe process tree construction.
-- `src/resources.rs`: Self-exclusion, PID reuse protection, disjoint overlap-free PID attribution, and session/pane aggregation.
-- `src/app.rs`: Stable-ID state management, sorting, filtering, expansion state, keyboard and mouse handling.
-- `src/ui.rs`: Borderless, theme-safe, 3-tier responsive Ratatui renderer and help overlay.
+- `src/rex.rs`: Rex CLI discovery, shared Lua topology collector, persistent `rex do --all` NDJSON watcher with title caching and visibility-aware suspension, single-source Rust app-client ranking, and one-shot `--snapshot` / jump helpers.
+- `src/process.rs`: Targeted `sysinfo` OS sampling (CPU + RAM only) on a dedicated suspendable background thread and cycle-safe process tree construction.
+- `src/resources.rs`: Self-exclusion, authoritative PID identity retention/pruning, disjoint overlap-free PID attribution, completeness propagation (`Verified` / `Partial` / `Unavailable`), bounded warnings, and index-backed session/tab aggregation (avoiding deep cloning of pane trees).
+- `src/app.rs`: Stable-ID state management, partial-safe expansion retention, sorting, filtering, keyboard and mouse handling.
+- `src/ui.rs`: Borderless, theme-safe, 3-tier responsive Ratatui renderer with modular row/metric helpers and help overlay.
 - `src/config.rs`: Optional JSON config file and zero-dependency CLI flag parser.
-- `src/main.rs`: Panic-safe terminal guard, `--snapshot` mode, and non-blocking event loop.
-- `plugin/rex-resources.lua`: Command palette action, floating layer launcher, and duplicate prevention.
+- `src/main.rs`: Panic-safe terminal guard (with focus-change events), `--snapshot` mode, and non-blocking event loop coordinating watcher and sampler workers.
+- `plugin/rex-resources.lua`: Command palette action, floating layer launcher, duplicate prevention, and 4-state toggle.
 
 ## Known Limitations
 
 - macOS local Rex sessions only (remote hosts, Linux, and Windows are out of scope).
-- No process termination, historical charts, or persistent analytics in the MVP.
-- Cross-session GUI switching from inside the standalone TUI depends on Rex.app Remote Control permissions.
-- Uses `rex do -e ...` every topology tick (~3s by default) rather than a persistent wire protocol client, because Rex does not document a public raw socket wire protocol.
+- No process termination, historical charts, or persistent analytics in `v0.1.0`.
+- Cross-session and cross-tab GUI switching from inside the standalone TUI depends on Rex.app Remote Control permissions.
+- Uses a persistent `rex do --all` subprocess rather than a raw socket wire protocol client, because Rex does not document a public raw socket wire protocol.
+- Minimizing the monitor fails if it is the only visible layer in a window; in that case the Lua toggle falls back to closing the layer.
+- `rex block ls --all --local --json` is not supported by Rex 1.0.1 (`--local` is unknown and `--json` requires `-s SESSION`); `rex-resources` queries all sessions directly through the Lua API instead.
 
 ## License
 

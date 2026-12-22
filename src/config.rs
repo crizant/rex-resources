@@ -148,33 +148,31 @@ where
 {
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(ParseOutcome::Help),
-            "-V" | "--version" => return Ok(ParseOutcome::Version),
-            "--snapshot" => cfg.snapshot_only = true,
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" if inline_value.is_none() => return Ok(ParseOutcome::Help),
+            "-V" | "--version" if inline_value.is_none() => return Ok(ParseOutcome::Version),
+            "--snapshot" if inline_value.is_none() => cfg.snapshot_only = true,
             "--refresh-ms" => {
-                let raw = next_value(&mut iter, "--refresh-ms")?;
-                let ms = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid value for --refresh-ms: {raw}"))?;
-                cfg.refresh_interval_ms = ms.max(MIN_REFRESH_MS);
+                let raw = take_value(flag, inline_value, &mut iter)?;
+                cfg.refresh_interval_ms = parse_ms(flag, &raw)?.max(MIN_REFRESH_MS);
             }
             "--topology-ms" => {
-                let raw = next_value(&mut iter, "--topology-ms")?;
-                let ms = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid value for --topology-ms: {raw}"))?;
-                cfg.topology_interval_ms = ms.max(MIN_TOPOLOGY_MS);
+                let raw = take_value(flag, inline_value, &mut iter)?;
+                cfg.topology_interval_ms = parse_ms(flag, &raw)?.max(MIN_TOPOLOGY_MS);
             }
             "--rex-bin" => {
-                let raw = next_value(&mut iter, "--rex-bin")?;
+                let raw = take_value(flag, inline_value, &mut iter)?;
                 if raw.is_empty() {
                     return Err("--rex-bin cannot be empty".to_string());
                 }
                 cfg.rex_bin = Some(PathBuf::from(raw));
             }
             "--view" => {
-                let raw = next_value(&mut iter, "--view")?;
+                let raw = take_value(flag, inline_value, &mut iter)?;
                 cfg.default_view = match raw.as_str() {
                     "panes" => ViewMode::Panes,
                     "tabs" => ViewMode::Tabs,
@@ -187,7 +185,7 @@ where
                 };
             }
             "--sort" => {
-                let raw = next_value(&mut iter, "--sort")?;
+                let raw = take_value(flag, inline_value, &mut iter)?;
                 cfg.default_sort = match raw.as_str() {
                     "cpu" => SortField::Cpu,
                     "memory" | "mem" | "rss" => SortField::Memory,
@@ -199,65 +197,27 @@ where
                     }
                 };
             }
-            _ if arg.starts_with("--refresh-ms=") => {
-                let raw = &arg["--refresh-ms=".len()..];
-                let ms = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid value for --refresh-ms: {raw}"))?;
-                cfg.refresh_interval_ms = ms.max(MIN_REFRESH_MS);
-            }
-            _ if arg.starts_with("--topology-ms=") => {
-                let raw = &arg["--topology-ms=".len()..];
-                let ms = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid value for --topology-ms: {raw}"))?;
-                cfg.topology_interval_ms = ms.max(MIN_TOPOLOGY_MS);
-            }
-            _ if arg.starts_with("--rex-bin=") => {
-                let raw = &arg["--rex-bin=".len()..];
-                if raw.is_empty() {
-                    return Err("--rex-bin cannot be empty".to_string());
-                }
-                cfg.rex_bin = Some(PathBuf::from(raw));
-            }
-            _ if arg.starts_with("--view=") => {
-                let raw = &arg["--view=".len()..];
-                cfg.default_view = match raw {
-                    "panes" => ViewMode::Panes,
-                    "tabs" => ViewMode::Tabs,
-                    "sessions" => ViewMode::Sessions,
-                    _ => {
-                        return Err(format!(
-                            "invalid --view '{raw}' (expected panes, tabs, or sessions)"
-                        ))
-                    }
-                };
-            }
-            _ if arg.starts_with("--sort=") => {
-                let raw = &arg["--sort=".len()..];
-                cfg.default_sort = match raw {
-                    "cpu" => SortField::Cpu,
-                    "memory" | "mem" | "rss" => SortField::Memory,
-                    "name" => SortField::Name,
-                    _ => {
-                        return Err(format!(
-                            "invalid --sort '{raw}' (expected cpu, memory, or name)"
-                        ))
-                    }
-                };
-            }
-            other => return Err(format!("unknown argument: {other}")),
+            _ => return Err(format!("unknown argument: {arg}")),
         }
     }
     Ok(ParseOutcome::Run(cfg))
 }
 
-fn next_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
+fn take_value<I>(flag: &str, inline: Option<&str>, iter: &mut I) -> Result<String, String>
 where
     I: Iterator<Item = String>,
 {
-    iter.next()
-        .ok_or_else(|| format!("missing value for {flag}"))
+    match inline {
+        Some(v) => Ok(v.to_string()),
+        None => iter
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}")),
+    }
+}
+
+fn parse_ms(flag: &str, raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid value for {flag}: {raw}"))
 }
 
 pub fn usage_text() -> &'static str {

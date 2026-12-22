@@ -192,10 +192,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, tier: WidthTier) {
     let total_cpu = format_opt_cpu(totals.cpu_percent, totals.metrics_status);
     let total_rss = format_opt_bytes(totals.rss_bytes, totals.metrics_status, false);
     let total_rss_compact = format_opt_bytes(totals.rss_bytes, totals.metrics_status, true);
-    let total_procs = totals
-        .process_count
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "n/a".to_string());
+    let total_procs = format_opt_procs(totals.process_count, totals.metrics_status);
 
     let mut line2 = vec![
         Span::styled("Panes", tab_style(ViewMode::Panes)),
@@ -580,367 +577,421 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
         ));
 
         match &row.kind {
-            RowKind::Session {
-                label,
-                tab_count,
-                pane_count,
-                top_process,
-                partial,
-                expanded,
-                expandable,
-                ..
-            } => {
-                let twisty = twisty_char(*expanded, *expandable);
-                let mark = if *partial { " !" } else { "" };
-                let session_text = format!("{twisty} {label}{mark}");
-                let counts_text = format!("{tab_count}t · {pane_count}p");
-                match tier {
-                    WidthTier::Wide => {
-                        spans.push(Span::styled(
-                            pad_right(&session_text, cols.col1_w),
-                            base_style.add_modifier(Modifier::BOLD),
-                        ));
-                        spans.push(Span::styled("  ", base_style));
-                        spans.push(Span::styled(
-                            pad_right(&counts_text, cols.col2_w),
-                            base_style.add_modifier(Modifier::DIM),
-                        ));
-                        spans.push(Span::styled("  ", base_style));
-                        spans.push(Span::styled(
-                            pad_right(top_process, cols.proc_w),
-                            base_style,
-                        ));
-                    }
-                    WidthTier::Medium => {
-                        let combined = format!("{session_text} ({counts_text})");
-                        spans.push(Span::styled(
-                            pad_right(&combined, cols.col1_w),
-                            base_style.add_modifier(Modifier::BOLD),
-                        ));
-                        spans.push(Span::styled(" ", base_style));
-                        spans.push(Span::styled(
-                            pad_right(top_process, cols.proc_w),
-                            base_style,
-                        ));
-                    }
-                    WidthTier::Narrow => {
-                        let combined = format!("{session_text} ({pane_count}p)");
-                        spans.push(Span::styled(
-                            pad_right(&combined, cols.col1_w),
-                            base_style.add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                }
+            RowKind::Session { .. } => {
+                render_session_cells(&mut spans, &row.kind, cols, tier, base_style);
             }
-            RowKind::Tab {
-                session_label,
-                label,
-                pane_count,
-                is_active,
-                is_detached_group,
-                top_process,
-                expanded,
-                expandable,
-                ..
-            } => {
-                let twisty = twisty_char(*expanded, *expandable);
-                let active_dot = if *is_active { "● " } else { "" };
-                let tab_text = format!("{twisty} {active_dot}{label} ({pane_count}p)");
-                let tab_style = if *is_detached_group {
-                    base_style.fg(Color::Yellow)
-                } else {
-                    base_style.add_modifier(Modifier::BOLD)
-                };
-                match tier {
-                    WidthTier::Wide => {
-                        spans.push(Span::styled(
-                            pad_right(session_label, cols.col1_w),
-                            base_style.add_modifier(Modifier::DIM),
-                        ));
-                        spans.push(Span::styled("  ", base_style));
-                        spans.push(Span::styled(pad_right(&tab_text, cols.col2_w), tab_style));
-                        spans.push(Span::styled("  ", base_style));
-                        spans.push(Span::styled(
-                            pad_right(top_process, cols.proc_w),
-                            base_style,
-                        ));
-                    }
-                    WidthTier::Medium => {
-                        let combined = format!("{twisty} {active_dot}{session_label} / {label}");
-                        spans.push(Span::styled(pad_right(&combined, cols.col1_w), tab_style));
-                        spans.push(Span::styled(" ", base_style));
-                        spans.push(Span::styled(
-                            pad_right(top_process, cols.proc_w),
-                            base_style,
-                        ));
-                    }
-                    WidthTier::Narrow => {
-                        let combined = format!("{twisty} {session_label} / {label}");
-                        spans.push(Span::styled(pad_right(&combined, cols.col1_w), tab_style));
-                    }
-                }
+            RowKind::Tab { .. } => {
+                render_tab_cells(&mut spans, &row.kind, cols, tier, base_style);
             }
-            RowKind::Pane {
-                session_label,
-                tab_label,
-                pane_label,
-                foreground_process,
-                status,
-                is_detached,
-                is_focused,
-                nesting,
-                expanded,
-                expandable,
-                ..
-            } => {
-                let twisty = twisty_char(*expanded, *expandable);
-                let focus_dot = if *is_focused { "● " } else { "" };
-                let badge = match (status, *is_detached) {
-                    (PaneStatus::Unavailable, true) => " [det·n/a]",
-                    (PaneStatus::Unavailable, false) => " [n/a]",
-                    (PaneStatus::Exited, true) => " [det·exit]",
-                    (PaneStatus::Exited, false) => " [exit]",
-                    (PaneStatus::Running, true) => " [det]",
-                    (PaneStatus::Running, false) => "",
-                };
-                let proc_style = match status {
-                    PaneStatus::Exited => base_style.add_modifier(Modifier::DIM),
-                    PaneStatus::Unavailable => base_style.fg(Color::Yellow),
-                    PaneStatus::Running if *is_detached => base_style.fg(Color::Yellow),
-                    PaneStatus::Running => base_style,
-                };
-                match tier {
-                    WidthTier::Wide => {
-                        match nesting {
-                            PaneNesting::TopLevel => {
-                                let pane_text = format!("{twisty} {focus_dot}{pane_label}{badge}");
-                                spans.push(Span::styled(
-                                    pad_right(session_label, cols.col1_w),
-                                    base_style.add_modifier(Modifier::DIM),
-                                ));
-                                spans.push(Span::styled("  ", base_style));
-                                spans.push(Span::styled(
-                                    pad_right(tab_label, cols.col2_w),
-                                    base_style.add_modifier(Modifier::DIM),
-                                ));
-                                spans.push(Span::styled("  ", base_style));
-                                spans.push(Span::styled(
-                                    pad_right(&pane_text, cols.col3_w),
-                                    base_style,
-                                ));
-                            }
-                            PaneNesting::UnderTab => {
-                                let pane_text =
-                                    format!("  {twisty} {focus_dot}{pane_label}{badge}");
-                                spans.push(Span::styled(pad_right("", cols.col1_w), base_style));
-                                spans.push(Span::styled("  ", base_style));
-                                spans.push(Span::styled(
-                                    pad_right(&pane_text, cols.col2_w),
-                                    base_style,
-                                ));
-                            }
-                            PaneNesting::UnderSession => {
-                                let pane_text =
-                                    format!("  {twisty} {focus_dot}{pane_label}{badge}");
-                                spans.push(Span::styled(
-                                    pad_right(&pane_text, cols.col1_w),
-                                    base_style,
-                                ));
-                                spans.push(Span::styled("  ", base_style));
-                                spans.push(Span::styled(
-                                    pad_right(tab_label, cols.col2_w),
-                                    base_style.add_modifier(Modifier::DIM),
-                                ));
-                            }
-                        }
-                        spans.push(Span::styled("  ", base_style));
-                        spans.push(Span::styled(
-                            pad_right(foreground_process, cols.proc_w),
-                            proc_style,
-                        ));
-                    }
-                    WidthTier::Medium => {
-                        let combined = match nesting {
-                            PaneNesting::TopLevel => {
-                                format!("{twisty} {focus_dot}{session_label} / {tab_label} / {pane_label}{badge}")
-                            }
-                            PaneNesting::UnderTab => {
-                                format!("  {twisty} {focus_dot}{pane_label}{badge}")
-                            }
-                            PaneNesting::UnderSession => {
-                                format!("  {twisty} {focus_dot}[{tab_label}] {pane_label}{badge}")
-                            }
-                        };
-                        spans.push(Span::styled(pad_right(&combined, cols.col1_w), base_style));
-                        spans.push(Span::styled(" ", base_style));
-                        spans.push(Span::styled(
-                            pad_right(foreground_process, cols.proc_w),
-                            proc_style,
-                        ));
-                    }
-                    WidthTier::Narrow => {
-                        let label = match nesting {
-                            PaneNesting::TopLevel => {
-                                format!(
-                                    "{twisty} {tab_label} / {pane_label} · {foreground_process}"
-                                )
-                            }
-                            PaneNesting::UnderTab => {
-                                format!(" {twisty} {pane_label}{badge}")
-                            }
-                            PaneNesting::UnderSession => {
-                                format!(" {twisty} [{tab_label}] {pane_label}{badge}")
-                            }
-                        };
-                        spans.push(Span::styled(pad_right(&label, cols.col1_w), base_style));
-                    }
-                }
+            RowKind::Pane { .. } => {
+                render_pane_cells(&mut spans, &row.kind, cols, tier, base_style);
             }
-            RowKind::Process {
-                pid,
-                name,
-                tree_prefix,
-                is_foreground,
-            } => {
-                let fg_mark = if *is_foreground { "*" } else { "" };
-                let label = format!("{tree_prefix}{name}{fg_mark} ({pid})");
-                let text_style = if *is_foreground {
-                    base_style.fg(Color::Green)
-                } else {
-                    base_style.add_modifier(Modifier::DIM)
-                };
-                match tier {
-                    WidthTier::Wide => {
-                        let full = if app.view == ViewMode::Panes {
-                            cols.col1_w + 2 + cols.col2_w + 2 + cols.col3_w + 2 + cols.proc_w
-                        } else {
-                            cols.col1_w + 2 + cols.col2_w + 2 + cols.proc_w
-                        };
-                        spans.push(Span::styled(pad_right(&label, full), text_style));
-                    }
-                    WidthTier::Medium => {
-                        let full = cols.col1_w + 1 + cols.proc_w;
-                        spans.push(Span::styled(pad_right(&label, full), text_style));
-                    }
-                    WidthTier::Narrow => {
-                        spans.push(Span::styled(pad_right(&label, cols.col1_w), text_style));
-                    }
-                }
+            RowKind::Process { .. } => {
+                render_process_cells(&mut spans, &row.kind, app.view, cols, tier, base_style);
             }
         }
 
-        let procs_str =
-            row.process_count
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| match row.metrics_status {
-                    MetricsStatus::Unavailable => "n/a".to_string(),
-                    MetricsStatus::Verified | MetricsStatus::Partial => "—".to_string(),
-                });
-
-        let cpu_text = format_opt_cpu(row.cpu_percent, row.metrics_status);
-        let rss_text =
-            format_opt_bytes(row.rss_bytes, row.metrics_status, tier == WidthTier::Narrow);
-        let cpu_color = match (row.metrics_status, row.cpu_percent) {
-            (MetricsStatus::Unavailable, _) => Color::Yellow,
-            (_, Some(pct)) => pane_cpu_color(pct),
-            (_, None) => Color::Yellow,
-        };
-        let rss_color_val = match (row.metrics_status, row.rss_bytes) {
-            (MetricsStatus::Unavailable, _) => Color::Yellow,
-            (_, Some(bytes)) => rss_color(bytes),
-            (_, None) => Color::Yellow,
-        };
-        let procs_style = if row.metrics_status == MetricsStatus::Unavailable {
-            base_style.fg(Color::Yellow)
-        } else {
-            base_style.add_modifier(Modifier::DIM)
-        };
-
-        match tier {
-            WidthTier::Wide => {
-                spans.push(Span::styled("  ", base_style));
-                spans.push(opt_bar_span(
-                    row.cpu_percent.map(|c| (c / 100.0).clamp(0.0, 1.0)),
-                    row.metrics_status,
-                    cols.cpu_bar_w,
-                    cpu_color,
-                    base_style,
-                ));
-                spans.push(Span::styled(" ", base_style));
-                spans.push(Span::styled(
-                    pad_left(&cpu_text, cols.cpu_w),
-                    base_style.fg(cpu_color),
-                ));
-                spans.push(Span::styled("  ", base_style));
-                spans.push(opt_bar_span(
-                    row.rss_bytes
-                        .map(|b| (b as f32 / max_rss_scale).clamp(0.0, 1.0)),
-                    row.metrics_status,
-                    cols.rss_bar_w,
-                    rss_color_val,
-                    base_style,
-                ));
-                spans.push(Span::styled(" ", base_style));
-                spans.push(Span::styled(
-                    pad_left(&rss_text, cols.rss_w),
-                    base_style.fg(rss_color_val),
-                ));
-                spans.push(Span::styled("  ", base_style));
-                spans.push(Span::styled(
-                    pad_left(&procs_str, cols.procs_w),
-                    procs_style,
-                ));
-            }
-            WidthTier::Medium => {
-                spans.push(Span::styled(" ", base_style));
-                spans.push(opt_bar_span(
-                    row.cpu_percent.map(|c| (c / 100.0).clamp(0.0, 1.0)),
-                    row.metrics_status,
-                    cols.cpu_bar_w,
-                    cpu_color,
-                    base_style,
-                ));
-                spans.push(Span::styled(" ", base_style));
-                spans.push(Span::styled(
-                    pad_left(&cpu_text, cols.cpu_w),
-                    base_style.fg(cpu_color),
-                ));
-                spans.push(Span::styled(" ", base_style));
-                spans.push(Span::styled(
-                    pad_left(&rss_text, cols.rss_w),
-                    base_style.fg(rss_color_val),
-                ));
-                spans.push(Span::styled(" ", base_style));
-                spans.push(Span::styled(
-                    pad_left(&procs_str, cols.procs_w),
-                    procs_style,
-                ));
-            }
-            WidthTier::Narrow => {
-                spans.push(Span::styled(" ", base_style));
-                spans.push(Span::styled(
-                    pad_left(&cpu_text, cols.cpu_w),
-                    base_style.fg(cpu_color),
-                ));
-                spans.push(Span::styled(" ", base_style));
-                spans.push(Span::styled(
-                    pad_left(&rss_text, cols.rss_w),
-                    base_style.fg(rss_color_val),
-                ));
-                if cols.show_procs {
-                    spans.push(Span::styled(" ", base_style));
-                    spans.push(Span::styled(
-                        pad_left(&procs_str, cols.procs_w),
-                        procs_style,
-                    ));
-                }
-            }
-        }
+        push_metric_cells(&mut spans, row, cols, tier, max_rss_scale, base_style);
 
         lines.push(Line::from(spans));
     }
 
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_session_cells<'a>(
+    spans: &mut Vec<Span<'a>>,
+    kind: &'a RowKind,
+    cols: Columns,
+    tier: WidthTier,
+    base_style: Style,
+) {
+    let RowKind::Session {
+        label,
+        tab_count,
+        pane_count,
+        top_process,
+        partial,
+        expanded,
+        expandable,
+        ..
+    } = kind
+    else {
+        return;
+    };
+    let twisty = twisty_char(*expanded, *expandable);
+    let mark = if *partial { " !" } else { "" };
+    let session_text = format!("{twisty} {label}{mark}");
+    let counts_text = format!("{tab_count}t · {pane_count}p");
+    match tier {
+        WidthTier::Wide => {
+            spans.push(Span::styled(
+                pad_right(&session_text, cols.col1_w),
+                base_style.add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled("  ", base_style));
+            spans.push(Span::styled(
+                pad_right(&counts_text, cols.col2_w),
+                base_style.add_modifier(Modifier::DIM),
+            ));
+            spans.push(Span::styled("  ", base_style));
+            spans.push(Span::styled(
+                pad_right(top_process, cols.proc_w),
+                base_style,
+            ));
+        }
+        WidthTier::Medium => {
+            let combined = format!("{session_text} ({counts_text})");
+            spans.push(Span::styled(
+                pad_right(&combined, cols.col1_w),
+                base_style.add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_right(top_process, cols.proc_w),
+                base_style,
+            ));
+        }
+        WidthTier::Narrow => {
+            let combined = format!("{session_text} ({pane_count}p)");
+            spans.push(Span::styled(
+                pad_right(&combined, cols.col1_w),
+                base_style.add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+}
+
+fn render_tab_cells<'a>(
+    spans: &mut Vec<Span<'a>>,
+    kind: &'a RowKind,
+    cols: Columns,
+    tier: WidthTier,
+    base_style: Style,
+) {
+    let RowKind::Tab {
+        session_label,
+        label,
+        pane_count,
+        is_active,
+        is_detached_group,
+        top_process,
+        expanded,
+        expandable,
+        ..
+    } = kind
+    else {
+        return;
+    };
+    let twisty = twisty_char(*expanded, *expandable);
+    let active_dot = if *is_active { "● " } else { "" };
+    let tab_text = format!("{twisty} {active_dot}{label} ({pane_count}p)");
+    let tab_style = if *is_detached_group {
+        base_style.fg(Color::Yellow)
+    } else {
+        base_style.add_modifier(Modifier::BOLD)
+    };
+    match tier {
+        WidthTier::Wide => {
+            spans.push(Span::styled(
+                pad_right(session_label, cols.col1_w),
+                base_style.add_modifier(Modifier::DIM),
+            ));
+            spans.push(Span::styled("  ", base_style));
+            spans.push(Span::styled(pad_right(&tab_text, cols.col2_w), tab_style));
+            spans.push(Span::styled("  ", base_style));
+            spans.push(Span::styled(
+                pad_right(top_process, cols.proc_w),
+                base_style,
+            ));
+        }
+        WidthTier::Medium => {
+            let combined = format!("{twisty} {active_dot}{session_label} / {label}");
+            spans.push(Span::styled(pad_right(&combined, cols.col1_w), tab_style));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_right(top_process, cols.proc_w),
+                base_style,
+            ));
+        }
+        WidthTier::Narrow => {
+            let combined = format!("{twisty} {session_label} / {label}");
+            spans.push(Span::styled(pad_right(&combined, cols.col1_w), tab_style));
+        }
+    }
+}
+
+fn render_pane_cells<'a>(
+    spans: &mut Vec<Span<'a>>,
+    kind: &'a RowKind,
+    cols: Columns,
+    tier: WidthTier,
+    base_style: Style,
+) {
+    let RowKind::Pane {
+        session_label,
+        tab_label,
+        pane_label,
+        foreground_process,
+        status,
+        is_detached,
+        is_focused,
+        nesting,
+        expanded,
+        expandable,
+        ..
+    } = kind
+    else {
+        return;
+    };
+    let twisty = twisty_char(*expanded, *expandable);
+    let focus_dot = if *is_focused { "● " } else { "" };
+    let badge = match (status, *is_detached) {
+        (PaneStatus::Unavailable, true) => " [det·n/a]",
+        (PaneStatus::Unavailable, false) => " [n/a]",
+        (PaneStatus::Exited, true) => " [det·exit]",
+        (PaneStatus::Exited, false) => " [exit]",
+        (PaneStatus::Running, true) => " [det]",
+        (PaneStatus::Running, false) => "",
+    };
+    let proc_style = match status {
+        PaneStatus::Exited => base_style.add_modifier(Modifier::DIM),
+        PaneStatus::Unavailable => base_style.fg(Color::Yellow),
+        PaneStatus::Running if *is_detached => base_style.fg(Color::Yellow),
+        PaneStatus::Running => base_style,
+    };
+    match tier {
+        WidthTier::Wide => {
+            match nesting {
+                PaneNesting::TopLevel => {
+                    let pane_text = format!("{twisty} {focus_dot}{pane_label}{badge}");
+                    spans.push(Span::styled(
+                        pad_right(session_label, cols.col1_w),
+                        base_style.add_modifier(Modifier::DIM),
+                    ));
+                    spans.push(Span::styled("  ", base_style));
+                    spans.push(Span::styled(
+                        pad_right(tab_label, cols.col2_w),
+                        base_style.add_modifier(Modifier::DIM),
+                    ));
+                    spans.push(Span::styled("  ", base_style));
+                    spans.push(Span::styled(pad_right(&pane_text, cols.col3_w), base_style));
+                }
+                PaneNesting::UnderTab => {
+                    let pane_text = format!("  {twisty} {focus_dot}{pane_label}{badge}");
+                    spans.push(Span::styled(pad_right("", cols.col1_w), base_style));
+                    spans.push(Span::styled("  ", base_style));
+                    spans.push(Span::styled(pad_right(&pane_text, cols.col2_w), base_style));
+                }
+                PaneNesting::UnderSession => {
+                    let pane_text = format!("  {twisty} {focus_dot}{pane_label}{badge}");
+                    spans.push(Span::styled(pad_right(&pane_text, cols.col1_w), base_style));
+                    spans.push(Span::styled("  ", base_style));
+                    spans.push(Span::styled(
+                        pad_right(tab_label, cols.col2_w),
+                        base_style.add_modifier(Modifier::DIM),
+                    ));
+                }
+            }
+            spans.push(Span::styled("  ", base_style));
+            spans.push(Span::styled(
+                pad_right(foreground_process, cols.proc_w),
+                proc_style,
+            ));
+        }
+        WidthTier::Medium => {
+            let combined = match nesting {
+                PaneNesting::TopLevel => {
+                    format!(
+                        "{twisty} {focus_dot}{session_label} / {tab_label} / {pane_label}{badge}"
+                    )
+                }
+                PaneNesting::UnderTab => {
+                    format!("  {twisty} {focus_dot}{pane_label}{badge}")
+                }
+                PaneNesting::UnderSession => {
+                    format!("  {twisty} {focus_dot}[{tab_label}] {pane_label}{badge}")
+                }
+            };
+            spans.push(Span::styled(pad_right(&combined, cols.col1_w), base_style));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_right(foreground_process, cols.proc_w),
+                proc_style,
+            ));
+        }
+        WidthTier::Narrow => {
+            let label = match nesting {
+                PaneNesting::TopLevel => {
+                    format!("{twisty} {tab_label} / {pane_label} · {foreground_process}")
+                }
+                PaneNesting::UnderTab => {
+                    format!(" {twisty} {pane_label}{badge}")
+                }
+                PaneNesting::UnderSession => {
+                    format!(" {twisty} [{tab_label}] {pane_label}{badge}")
+                }
+            };
+            spans.push(Span::styled(pad_right(&label, cols.col1_w), base_style));
+        }
+    }
+}
+
+fn render_process_cells<'a>(
+    spans: &mut Vec<Span<'a>>,
+    kind: &'a RowKind,
+    view: ViewMode,
+    cols: Columns,
+    tier: WidthTier,
+    base_style: Style,
+) {
+    let RowKind::Process {
+        pid,
+        name,
+        tree_prefix,
+        is_foreground,
+    } = kind
+    else {
+        return;
+    };
+    let fg_mark = if *is_foreground { "*" } else { "" };
+    let label = format!("{tree_prefix}{name}{fg_mark} ({pid})");
+    let text_style = if *is_foreground {
+        base_style.fg(Color::Green)
+    } else {
+        base_style.add_modifier(Modifier::DIM)
+    };
+    match tier {
+        WidthTier::Wide => {
+            let full = if view == ViewMode::Panes {
+                cols.col1_w + 2 + cols.col2_w + 2 + cols.col3_w + 2 + cols.proc_w
+            } else {
+                cols.col1_w + 2 + cols.col2_w + 2 + cols.proc_w
+            };
+            spans.push(Span::styled(pad_right(&label, full), text_style));
+        }
+        WidthTier::Medium => {
+            let full = cols.col1_w + 1 + cols.proc_w;
+            spans.push(Span::styled(pad_right(&label, full), text_style));
+        }
+        WidthTier::Narrow => {
+            spans.push(Span::styled(pad_right(&label, cols.col1_w), text_style));
+        }
+    }
+}
+
+fn push_metric_cells<'a>(
+    spans: &mut Vec<Span<'a>>,
+    row: &crate::app::VisibleRow,
+    cols: Columns,
+    tier: WidthTier,
+    max_rss_scale: f32,
+    base_style: Style,
+) {
+    let procs_str = if matches!(row.kind, RowKind::Process { .. }) {
+        "—".to_string()
+    } else {
+        format_opt_procs(row.process_count, row.metrics_status)
+    };
+    let cpu_text = format_opt_cpu(row.cpu_percent, row.metrics_status);
+    let rss_text = format_opt_bytes(row.rss_bytes, row.metrics_status, tier == WidthTier::Narrow);
+    let cpu_color = match (row.metrics_status, row.cpu_percent) {
+        (MetricsStatus::Unavailable, _) | (_, None) => Color::Yellow,
+        (_, Some(pct)) => pane_cpu_color(pct),
+    };
+    let rss_color_val = match (row.metrics_status, row.rss_bytes) {
+        (MetricsStatus::Unavailable, _) | (_, None) => Color::Yellow,
+        (_, Some(bytes)) => rss_color(bytes),
+    };
+    let procs_style = match row.metrics_status {
+        MetricsStatus::Unavailable | MetricsStatus::Partial
+            if !matches!(row.kind, RowKind::Process { .. }) =>
+        {
+            base_style.fg(Color::Yellow)
+        }
+        _ => base_style.add_modifier(Modifier::DIM),
+    };
+
+    match tier {
+        WidthTier::Wide => {
+            spans.push(Span::styled("  ", base_style));
+            spans.push(opt_bar_span(
+                row.cpu_percent.map(|c| (c / 100.0).clamp(0.0, 1.0)),
+                row.metrics_status,
+                cols.cpu_bar_w,
+                cpu_color,
+                base_style,
+            ));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_left(&cpu_text, cols.cpu_w),
+                base_style.fg(cpu_color),
+            ));
+            spans.push(Span::styled("  ", base_style));
+            spans.push(opt_bar_span(
+                row.rss_bytes
+                    .map(|b| (b as f32 / max_rss_scale).clamp(0.0, 1.0)),
+                row.metrics_status,
+                cols.rss_bar_w,
+                rss_color_val,
+                base_style,
+            ));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_left(&rss_text, cols.rss_w),
+                base_style.fg(rss_color_val),
+            ));
+            spans.push(Span::styled("  ", base_style));
+            spans.push(Span::styled(
+                pad_left(&procs_str, cols.procs_w),
+                procs_style,
+            ));
+        }
+        WidthTier::Medium => {
+            spans.push(Span::styled(" ", base_style));
+            spans.push(opt_bar_span(
+                row.cpu_percent.map(|c| (c / 100.0).clamp(0.0, 1.0)),
+                row.metrics_status,
+                cols.cpu_bar_w,
+                cpu_color,
+                base_style,
+            ));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_left(&cpu_text, cols.cpu_w),
+                base_style.fg(cpu_color),
+            ));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_left(&rss_text, cols.rss_w),
+                base_style.fg(rss_color_val),
+            ));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_left(&procs_str, cols.procs_w),
+                procs_style,
+            ));
+        }
+        WidthTier::Narrow => {
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_left(&cpu_text, cols.cpu_w),
+                base_style.fg(cpu_color),
+            ));
+            spans.push(Span::styled(" ", base_style));
+            spans.push(Span::styled(
+                pad_left(&rss_text, cols.rss_w),
+                base_style.fg(rss_color_val),
+            ));
+            if cols.show_procs {
+                spans.push(Span::styled(" ", base_style));
+                spans.push(Span::styled(
+                    pad_left(&procs_str, cols.procs_w),
+                    procs_style,
+                ));
+            }
+        }
+    }
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect, tier: WidthTier) {
@@ -983,9 +1034,24 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, tier: WidthTier) {
             truncate_chars(msg, left_budget),
             Style::default().fg(Color::Yellow),
         )
+    } else if let RexState::Error(err) = &app.rex_state {
+        let msg = if app.snapshot.panes.is_empty() {
+            format!("⚠ {err}")
+        } else {
+            format!("⚠ stale topology: {err}")
+        };
+        Span::styled(
+            truncate_chars(&msg, left_budget),
+            Style::default().fg(Color::Red),
+        )
     } else if let Some(warn) = app.snapshot.warnings.first() {
         Span::styled(
             truncate_chars(&format!("⚠ {warn}"), left_budget),
+            Style::default().fg(Color::Yellow),
+        )
+    } else if app.snapshot.partial_discovery {
+        Span::styled(
+            truncate_chars("⚠ partial topology snapshot (*)", left_budget),
             Style::default().fg(Color::Yellow),
         )
     } else {
@@ -1181,6 +1247,14 @@ pub fn format_cpu(pct: f32) -> String {
     }
 }
 
+fn format_opt_procs(count: Option<usize>, status: MetricsStatus) -> String {
+    match (status, count) {
+        (MetricsStatus::Unavailable, _) | (_, None) => "n/a".to_string(),
+        (MetricsStatus::Partial, Some(v)) => format!("{v}*"),
+        (MetricsStatus::Verified, Some(v)) => v.to_string(),
+    }
+}
+
 fn format_opt_cpu(pct: Option<f32>, status: MetricsStatus) -> String {
     match (status, pct) {
         (MetricsStatus::Unavailable, _) | (_, None) => "n/a".to_string(),
@@ -1361,7 +1435,8 @@ mod tests {
                 rss_bytes: Some(1_200_000_000),
                 metrics_status: MetricsStatus::Verified,
                 top_process: "cargo test".to_string(),
-                panes: vec![pane.clone()],
+                pane_ids: vec!["block:1".to_string()],
+                pane_indices: vec![0],
             }],
             tabs: vec![TabMetrics {
                 tab_key: "window:1".to_string(),
@@ -1379,7 +1454,8 @@ mod tests {
                 rss_bytes: Some(1_200_000_000),
                 metrics_status: MetricsStatus::Verified,
                 top_process: "cargo test".to_string(),
-                panes: vec![pane.clone()],
+                pane_ids: vec!["block:1".to_string()],
+                pane_indices: vec![0],
             }],
             panes: vec![pane],
             own_pane: None,

@@ -75,7 +75,9 @@ pub struct TabMetrics {
     pub rss_bytes: Option<u64>,
     pub metrics_status: MetricsStatus,
     pub top_process: String,
-    pub panes: Vec<PaneMetrics>,
+    pub pane_ids: Vec<String>,
+    #[serde(skip)]
+    pub pane_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -92,7 +94,9 @@ pub struct SessionMetrics {
     pub rss_bytes: Option<u64>,
     pub metrics_status: MetricsStatus,
     pub top_process: String,
-    pub panes: Vec<PaneMetrics>,
+    pub pane_ids: Vec<String>,
+    #[serde(skip)]
+    pub pane_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -129,6 +133,7 @@ pub struct OwnPaneInfo {
     pub window_id: Option<String>,
     pub layer_id: Option<String>,
     pub layer_kind: Option<String>,
+    pub layer_state: Option<String>,
     pub owner: Option<String>,
 }
 
@@ -150,6 +155,7 @@ pub struct MonitorSnapshot {
 
 #[derive(Debug, Default)]
 struct BlockPidState {
+    session_id: String,
     verified: HashMap<u32, u64>,
     invalidated: HashSet<u32>,
 }
@@ -197,7 +203,16 @@ impl PidIdentityTracker {
         Ok(record.pid)
     }
 
-    fn resolve_root(&mut self, block: &RexBlock, table: &ProcessTable<'_>) -> RootResolution {
+    fn resolve_root(
+        &mut self,
+        session_id: &str,
+        block: &RexBlock,
+        table: &ProcessTable<'_>,
+    ) -> RootResolution {
+        let state = self.states.entry(block.block_id.clone()).or_default();
+        state.session_id.clear();
+        state.session_id.push_str(session_id);
+
         let Some(proc_meta) = block.process.as_ref() else {
             // Preserve existing identity state across transient RPC failures.
             let reason = block
@@ -217,8 +232,6 @@ impl PidIdentityTracker {
         if let Some(fg) = proc_meta.foreground.as_ref() {
             reported_pids.insert(fg.pid);
         }
-
-        let state = self.states.entry(block.block_id.clone()).or_default();
 
         if proc_meta.last_exit.is_some() {
             state.verified.clear();
@@ -295,9 +308,24 @@ impl PidIdentityTracker {
         )
     }
 
-    fn retain_blocks(&mut self, live_blocks: &HashSet<&str>) {
-        self.states
-            .retain(|block_id, _| live_blocks.contains(block_id.as_str()));
+    fn retain_authoritative(
+        &mut self,
+        present_sessions: &HashSet<&str>,
+        complete_sessions: &HashSet<&str>,
+        live_blocks: &HashSet<&str>,
+    ) {
+        self.states.retain(|block_id, state| {
+            // Keep identities for sessions still present whose block list was incomplete;
+            // only drop state once an authoritative snapshot confirms session or block removal.
+            present_sessions.contains(state.session_id.as_str())
+                && (!complete_sessions.contains(state.session_id.as_str())
+                    || live_blocks.contains(block_id.as_str()))
+        });
+    }
+
+    #[cfg(test)]
+    fn tracked_block_count(&self) -> usize {
+        self.states.len()
     }
 }
 
@@ -315,6 +343,7 @@ struct SessionOrderEntry<'a> {
     label: String,
     active_window_id: Option<String>,
     partial: bool,
+    blocks_complete: bool,
     windows: &'a [crate::rex::RexWindow],
 }
 
@@ -323,35 +352,58 @@ pub fn aggregate(
     system: &SystemSnapshot,
     self_block_id: Option<&str>,
     self_pid: u32,
+    topology_stale: bool,
     tracker: &mut PidIdentityTracker,
 ) -> MonitorSnapshot {
     let table = ProcessTable::build(&system.processes);
     let excluded_pids = table.subtree_pids(self_pid);
 
     let Some(rex) = rex_snapshot else {
-        tracker.states.clear();
+        // Never discard PID reuse state when Rex is temporarily unreachable.
         return MonitorSnapshot {
             host_name: system.host_name.clone(),
             logical_cores: system.logical_cores,
             system_cpu_percent: system.total_cpu_percent,
             system_used_memory_bytes: system.used_memory_bytes,
             system_total_memory_bytes: system.total_memory_bytes,
+            rex_totals: RexTotals {
+                session_count: 0,
+                tab_count: 0,
+                pane_count: 0,
+                unavailable_pane_count: 0,
+                process_count: None,
+                cpu_percent: None,
+                rss_bytes: None,
+                metrics_status: MetricsStatus::Unavailable,
+            },
+            partial_discovery: true,
             ..MonitorSnapshot::default()
         };
     };
 
+    let topology_complete = rex.is_topology_complete();
     let mut own_pane: Option<OwnPaneInfo> = None;
+    let mut present_sessions: HashSet<&str> = HashSet::new();
+    let mut complete_sessions: HashSet<&str> = HashSet::new();
     let mut live_block_ids: HashSet<&str> = HashSet::new();
     let mut candidates: Vec<PaneCandidate<'_>> = Vec::new();
     let mut session_order: Vec<SessionOrderEntry<'_>> = Vec::new();
 
     for session in &rex.sessions {
+        let sid = session.session_id.as_str();
+        let blocks_complete = session.is_blocks_complete();
+        present_sessions.insert(sid);
+        if blocks_complete {
+            complete_sessions.insert(sid);
+        }
+
         let session_label = format_session_label(&session.label, &session.session_id);
         session_order.push(SessionOrderEntry {
-            session_id: session.session_id.as_str(),
+            session_id: sid,
             label: session_label.clone(),
             active_window_id: session.active_window_id.clone(),
             partial: session.partial,
+            blocks_complete,
             windows: &session.windows,
         });
 
@@ -366,13 +418,14 @@ pub fn aggregate(
                     window_id: block.window_id.clone(),
                     layer_id: block.layer_id.clone(),
                     layer_kind: block.layer_kind.clone(),
+                    layer_state: block.layer_state.clone(),
                     owner: block.owner.clone(),
                 });
                 continue;
             }
 
             live_block_ids.insert(block.block_id.as_str());
-            let resolution = tracker.resolve_root(block, &table);
+            let resolution = tracker.resolve_root(sid, block, &table);
             let reachable = match resolution {
                 RootResolution::Resolved(root) => {
                     table.reachable_with_depth(&[root], &excluded_pids)
@@ -391,7 +444,7 @@ pub fn aggregate(
                 .map(|fg| fg.pid);
 
             candidates.push(PaneCandidate {
-                session_id: &session.session_id,
+                session_id: sid,
                 session_label: session_label.clone(),
                 block,
                 resolution,
@@ -401,199 +454,81 @@ pub fn aggregate(
         }
     }
 
-    tracker.retain_blocks(&live_block_ids);
-
-    // Assign every reachable PID to at most one owning pane to prevent double counting.
-    // Smallest depth from a pane root wins (deepest/most specific pane claims its subtree),
-    // with deterministic tie-breaking by lexicographically smallest block_id.
-    let mut pid_owner: HashMap<u32, (&str, usize)> = HashMap::new();
-    for cand in &candidates {
-        for (&pid, &depth) in &cand.reachable {
-            match pid_owner.get(&pid) {
-                None => {
-                    pid_owner.insert(pid, (cand.block.block_id.as_str(), depth));
-                }
-                Some(&(owner_id, owner_depth)) => {
-                    if depth < owner_depth
-                        || (depth == owner_depth && cand.block.block_id.as_str() < owner_id)
-                    {
-                        pid_owner.insert(pid, (cand.block.block_id.as_str(), depth));
-                    }
-                }
-            }
-        }
+    if topology_complete && !topology_stale {
+        tracker.retain_authoritative(&present_sessions, &complete_sessions, &live_block_ids);
     }
 
-    let mut owned_by_block: HashMap<&str, HashSet<u32>> = HashMap::new();
-    for (&pid, &(owner_id, _)) in &pid_owner {
-        owned_by_block.entry(owner_id).or_default().insert(pid);
-    }
-
-    let mut panes_by_session: HashMap<&str, Vec<PaneMetrics>> = HashMap::new();
+    let mut owned_by_block = assign_pid_owners(&candidates);
+    let mut pane_indices_by_session: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut all_panes: Vec<PaneMetrics> = Vec::with_capacity(candidates.len());
 
     for cand in candidates {
         let owned = owned_by_block
             .remove(cand.block.block_id.as_str())
             .unwrap_or_default();
-
-        let is_detached = cand.block.placement == "detached";
-        let (status, metrics_status, attribution_note, root_pid, cpu_opt, rss_opt, procs_opt, tree) =
-            match cand.resolution {
-                RootResolution::Exited => (
-                    PaneStatus::Exited,
-                    MetricsStatus::Verified,
-                    None,
-                    None,
-                    Some(0.0),
-                    Some(0),
-                    Some(0),
-                    Vec::new(),
-                ),
-                RootResolution::Unavailable(reason) => (
-                    PaneStatus::Unavailable,
-                    MetricsStatus::Unavailable,
-                    Some(reason),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Vec::new(),
-                ),
-                RootResolution::Resolved(root) => {
-                    if owned.is_empty() {
-                        (
-                            PaneStatus::Unavailable,
-                            MetricsStatus::Unavailable,
-                            Some("process subtree excluded or owned by another pane".to_string()),
-                            Some(root),
-                            None,
-                            None,
-                            None,
-                            Vec::new(),
-                        )
-                    } else {
-                        let mut cpu_sum = 0.0f32;
-                        let mut rss_sum = 0u64;
-                        for &pid in &owned {
-                            if let Some(rec) = table.get(pid) {
-                                cpu_sum += rec.cpu_percent;
-                                rss_sum = rss_sum.saturating_add(rec.rss_bytes);
-                            }
-                        }
-                        let tree = if owned.contains(&root) {
-                            build_process_node(
-                                root,
-                                &table,
-                                &owned,
-                                cand.foreground_pid,
-                                &mut HashSet::new(),
-                            )
-                            .into_iter()
-                            .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        (
-                            PaneStatus::Running,
-                            MetricsStatus::Verified,
-                            None,
-                            Some(root),
-                            Some(cpu_sum),
-                            Some(rss_sum),
-                            Some(owned.len()),
-                            tree,
-                        )
-                    }
-                }
-            };
-
-        let foreground_process =
-            resolve_foreground_label(cand.block, &owned, &table, status, cand.foreground_pid);
-        let label = format_pane_label(cand.block);
-        let tab_label = format_tab_label(
-            &cand.block.window_label,
-            cand.block.window_index,
-            cand.block.window_id.as_deref(),
-            is_detached,
-        );
-
-        let pane = PaneMetrics {
-            block_id: cand.block.block_id.clone(),
-            session_id: cand.session_id.to_string(),
-            session_label: cand.session_label,
-            window_id: cand.block.window_id.clone(),
-            window_label: cand.block.window_label.clone(),
-            tab_label,
-            window_index: cand.block.window_index,
-            layer_kind: cand.block.layer_kind.clone(),
-            owner: cand.block.owner.clone(),
-            label,
-            foreground_process,
-            status,
-            is_detached,
-            is_focused: cand.block.is_focused && cand.block.is_active_window,
-            metrics_status,
-            attribution_note,
-            cpu_percent: cpu_opt,
-            rss_bytes: rss_opt,
-            process_count: procs_opt,
-            root_pid,
-            tree,
-        };
-
-        panes_by_session
+        let pane_idx = all_panes.len();
+        pane_indices_by_session
             .entry(cand.session_id)
             .or_default()
-            .push(pane.clone());
-        all_panes.push(pane);
+            .push(pane_idx);
+        all_panes.push(build_pane_metrics(cand, owned, &table, topology_stale));
     }
 
     let mut sessions = Vec::with_capacity(session_order.len());
     let mut tabs = Vec::new();
-    let mut total_unavailable_panes = 0usize;
+    let any_session_incomplete = session_order.iter().any(|e| !e.blocks_complete);
 
     for entry in session_order {
-        let panes = panes_by_session
+        let pane_indices = pane_indices_by_session
             .remove(entry.session_id)
             .unwrap_or_default();
+        let session_incomplete = topology_stale || !topology_complete || !entry.blocks_complete;
         let session_tabs = build_session_tabs(
             entry.session_id,
             &entry.label,
             entry.windows,
             entry.active_window_id.as_deref(),
-            &panes,
+            &all_panes,
+            &pane_indices,
             own_pane.as_ref(),
+            session_incomplete,
         );
         let tab_count = session_tabs.len();
         tabs.extend(session_tabs);
 
-        let agg = summarize_panes(&panes);
-        total_unavailable_panes += agg.unavailable_pane_count;
-
-        let top_process = pick_top_process(&panes);
+        let agg = summarize_panes(&all_panes, &pane_indices, session_incomplete);
+        let top_process = pick_top_process(&all_panes, &pane_indices);
+        let pane_ids = collect_pane_ids(&all_panes, &pane_indices);
+        let session_partial =
+            entry.partial || session_incomplete || agg.metrics_status != MetricsStatus::Verified;
 
         sessions.push(SessionMetrics {
             session_id: entry.session_id.to_string(),
             label: entry.label,
             active_window_id: entry.active_window_id,
-            partial: entry.partial,
+            partial: session_partial,
             tab_count,
-            pane_count: panes.len(),
+            pane_count: pane_indices.len(),
             unavailable_pane_count: agg.unavailable_pane_count,
             process_count: agg.process_count,
             cpu_percent: agg.cpu_percent,
             rss_bytes: agg.rss_bytes,
             metrics_status: agg.metrics_status,
             top_process,
-            panes,
+            pane_ids,
+            pane_indices,
         });
     }
 
-    let total_agg = summarize_panes(&all_panes);
-    let partial_discovery = !rex.warnings.is_empty()
-        || rex.sessions.iter().any(|s| s.partial)
-        || total_unavailable_panes > 0;
+    let all_indices: Vec<usize> = (0..all_panes.len()).collect();
+    let totals_incomplete = topology_stale || !topology_complete || any_session_incomplete;
+    let total_agg = summarize_panes(&all_panes, &all_indices, totals_incomplete);
+    let warnings = bound_warnings(rex.warnings.clone());
+    let partial_discovery = topology_stale
+        || !topology_complete
+        || !warnings.is_empty()
+        || sessions.iter().any(|s| s.partial)
+        || total_agg.metrics_status != MetricsStatus::Verified;
 
     MonitorSnapshot {
         host_name: system.host_name.clone(),
@@ -615,9 +550,171 @@ pub fn aggregate(
         tabs,
         panes: all_panes,
         own_pane,
-        warnings: rex.warnings.clone(),
+        warnings,
         partial_discovery,
     }
+}
+
+/// Assigns every reachable PID to at most one owning pane to prevent double counting.
+/// Smallest depth from a pane root wins (deepest/most specific pane claims its subtree),
+/// with deterministic tie-breaking by lexicographically smallest block_id.
+fn assign_pid_owners<'a>(candidates: &[PaneCandidate<'a>]) -> HashMap<&'a str, HashSet<u32>> {
+    let mut pid_owner: HashMap<u32, (&'a str, usize)> = HashMap::new();
+    for cand in candidates {
+        for (&pid, &depth) in &cand.reachable {
+            match pid_owner.get(&pid) {
+                None => {
+                    pid_owner.insert(pid, (cand.block.block_id.as_str(), depth));
+                }
+                Some(&(owner_id, owner_depth)) => {
+                    if depth < owner_depth
+                        || (depth == owner_depth && cand.block.block_id.as_str() < owner_id)
+                    {
+                        pid_owner.insert(pid, (cand.block.block_id.as_str(), depth));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut owned_by_block: HashMap<&'a str, HashSet<u32>> = HashMap::new();
+    for (&pid, &(owner_id, _)) in &pid_owner {
+        owned_by_block.entry(owner_id).or_default().insert(pid);
+    }
+    owned_by_block
+}
+
+fn build_pane_metrics(
+    cand: PaneCandidate<'_>,
+    owned: HashSet<u32>,
+    table: &ProcessTable<'_>,
+    topology_stale: bool,
+) -> PaneMetrics {
+    let is_detached = cand.block.placement == "detached";
+    let (status, mut metrics_status, attribution_note, root_pid, cpu_opt, rss_opt, procs_opt, tree) =
+        match cand.resolution {
+            RootResolution::Exited => (
+                PaneStatus::Exited,
+                MetricsStatus::Verified,
+                None,
+                None,
+                Some(0.0),
+                Some(0),
+                Some(0),
+                Vec::new(),
+            ),
+            RootResolution::Unavailable(reason) => (
+                PaneStatus::Unavailable,
+                MetricsStatus::Unavailable,
+                Some(reason),
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+            ),
+            RootResolution::Resolved(root) => {
+                if owned.is_empty() {
+                    (
+                        PaneStatus::Unavailable,
+                        MetricsStatus::Unavailable,
+                        Some("process subtree excluded or owned by another pane".to_string()),
+                        Some(root),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                } else {
+                    let mut cpu_sum = 0.0f32;
+                    let mut rss_sum = 0u64;
+                    for &pid in &owned {
+                        if let Some(rec) = table.get(pid) {
+                            cpu_sum += rec.cpu_percent;
+                            rss_sum = rss_sum.saturating_add(rec.rss_bytes);
+                        }
+                    }
+                    let tree = if owned.contains(&root) {
+                        build_process_node(
+                            root,
+                            table,
+                            &owned,
+                            cand.foreground_pid,
+                            &mut HashSet::new(),
+                        )
+                        .into_iter()
+                        .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        PaneStatus::Running,
+                        MetricsStatus::Verified,
+                        None,
+                        Some(root),
+                        Some(cpu_sum),
+                        Some(rss_sum),
+                        Some(owned.len()),
+                        tree,
+                    )
+                }
+            }
+        };
+
+    if topology_stale && metrics_status == MetricsStatus::Verified {
+        metrics_status = MetricsStatus::Partial;
+    }
+
+    let foreground_process =
+        resolve_foreground_label(cand.block, &owned, table, status, cand.foreground_pid);
+    let label = format_pane_label(cand.block);
+    let tab_label = format_tab_label(
+        &cand.block.window_label,
+        cand.block.window_index,
+        cand.block.window_id.as_deref(),
+        is_detached,
+    );
+
+    PaneMetrics {
+        block_id: cand.block.block_id.clone(),
+        session_id: cand.session_id.to_string(),
+        session_label: cand.session_label,
+        window_id: cand.block.window_id.clone(),
+        window_label: cand.block.window_label.clone(),
+        tab_label,
+        window_index: cand.block.window_index,
+        layer_kind: cand.block.layer_kind.clone(),
+        owner: cand.block.owner.clone(),
+        label,
+        foreground_process,
+        status,
+        is_detached,
+        is_focused: cand.block.is_focused && cand.block.is_active_window,
+        metrics_status,
+        attribution_note,
+        cpu_percent: cpu_opt,
+        rss_bytes: rss_opt,
+        process_count: procs_opt,
+        root_pid,
+        tree,
+    }
+}
+
+fn bound_warnings(mut warnings: Vec<String>) -> Vec<String> {
+    let limit = crate::rex::MAX_WARNINGS;
+    if warnings.len() > limit {
+        let extra = warnings.len() - limit;
+        warnings.truncate(limit);
+        warnings.push(format!("... and {extra} more warnings"));
+    }
+    warnings
+}
+
+fn collect_pane_ids(all_panes: &[PaneMetrics], indices: &[usize]) -> Vec<String> {
+    indices
+        .iter()
+        .filter_map(|&idx| all_panes.get(idx).map(|p| p.block_id.clone()))
+        .collect()
 }
 
 struct AggregateSummary {
@@ -628,26 +725,48 @@ struct AggregateSummary {
     metrics_status: MetricsStatus,
 }
 
-fn summarize_panes(panes: &[PaneMetrics]) -> AggregateSummary {
-    if panes.is_empty() {
-        return AggregateSummary {
-            unavailable_pane_count: 0,
-            process_count: Some(0),
-            cpu_percent: Some(0.0),
-            rss_bytes: Some(0),
-            metrics_status: MetricsStatus::Verified,
+fn summarize_panes(
+    all_panes: &[PaneMetrics],
+    indices: &[usize],
+    incomplete: bool,
+) -> AggregateSummary {
+    if indices.is_empty() {
+        return if incomplete {
+            AggregateSummary {
+                unavailable_pane_count: 0,
+                process_count: None,
+                cpu_percent: None,
+                rss_bytes: None,
+                metrics_status: MetricsStatus::Unavailable,
+            }
+        } else {
+            AggregateSummary {
+                unavailable_pane_count: 0,
+                process_count: Some(0),
+                cpu_percent: Some(0.0),
+                rss_bytes: Some(0),
+                metrics_status: MetricsStatus::Verified,
+            }
         };
     }
 
     let mut unavailable = 0usize;
+    let mut any_partial = false;
     let mut cpu_sum = 0.0f32;
     let mut rss_sum = 0u64;
     let mut proc_sum = 0usize;
 
-    for p in panes {
+    for &idx in indices {
+        let Some(p) = all_panes.get(idx) else {
+            unavailable += 1;
+            continue;
+        };
         if p.metrics_status == MetricsStatus::Unavailable {
             unavailable += 1;
             continue;
+        }
+        if p.metrics_status == MetricsStatus::Partial {
+            any_partial = true;
         }
         if let Some(c) = p.cpu_percent {
             cpu_sum += c;
@@ -660,7 +779,7 @@ fn summarize_panes(panes: &[PaneMetrics]) -> AggregateSummary {
         }
     }
 
-    if unavailable == panes.len() {
+    if unavailable == indices.len() {
         AggregateSummary {
             unavailable_pane_count: unavailable,
             process_count: None,
@@ -668,7 +787,7 @@ fn summarize_panes(panes: &[PaneMetrics]) -> AggregateSummary {
             rss_bytes: None,
             metrics_status: MetricsStatus::Unavailable,
         }
-    } else if unavailable > 0 {
+    } else if unavailable > 0 || any_partial || incomplete {
         AggregateSummary {
             unavailable_pane_count: unavailable,
             process_count: Some(proc_sum),
@@ -687,9 +806,10 @@ fn summarize_panes(panes: &[PaneMetrics]) -> AggregateSummary {
     }
 }
 
-fn pick_top_process(panes: &[PaneMetrics]) -> String {
-    panes
+fn pick_top_process(all_panes: &[PaneMetrics], indices: &[usize]) -> String {
+    indices
         .iter()
+        .filter_map(|&idx| all_panes.get(idx))
         .max_by(|a, b| {
             let a_avail = a.metrics_status != MetricsStatus::Unavailable;
             let b_avail = b.metrics_status != MetricsStatus::Unavailable;
@@ -706,25 +826,29 @@ fn pick_top_process(panes: &[PaneMetrics]) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_session_tabs(
     session_id: &str,
     session_label: &str,
     windows: &[crate::rex::RexWindow],
     active_window_id: Option<&str>,
-    panes: &[PaneMetrics],
+    all_panes: &[PaneMetrics],
+    session_pane_indices: &[usize],
     own_pane: Option<&OwnPaneInfo>,
+    session_incomplete: bool,
 ) -> Vec<TabMetrics> {
-    let mut panes_by_window: HashMap<&str, Vec<PaneMetrics>> = HashMap::new();
-    let mut detached_panes: Vec<PaneMetrics> = Vec::new();
-    let mut unplaced_panes: Vec<PaneMetrics> = Vec::new();
+    let mut panes_by_window: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut detached_panes: Vec<usize> = Vec::new();
+    let mut unplaced_panes: Vec<usize> = Vec::new();
 
-    for pane in panes {
+    for &idx in session_pane_indices {
+        let pane = &all_panes[idx];
         if pane.is_detached {
-            detached_panes.push(pane.clone());
+            detached_panes.push(idx);
         } else if let Some(wid) = pane.window_id.as_deref() {
-            panes_by_window.entry(wid).or_default().push(pane.clone());
+            panes_by_window.entry(wid).or_default().push(idx);
         } else {
-            unplaced_panes.push(pane.clone());
+            unplaced_panes.push(idx);
         }
     }
 
@@ -744,8 +868,9 @@ fn build_session_tabs(
         if win_panes.is_empty() && own_window_in_session == Some(win.window_id.as_str()) {
             continue;
         }
-        let agg = summarize_panes(&win_panes);
-        let top_process = pick_top_process(&win_panes);
+        let agg = summarize_panes(all_panes, &win_panes, session_incomplete);
+        let top_process = pick_top_process(all_panes, &win_panes);
+        let pane_ids = collect_pane_ids(all_panes, &win_panes);
         let label = format_tab_label(
             &win.label,
             if win.index > 0 { Some(win.index) } else { None },
@@ -768,7 +893,8 @@ fn build_session_tabs(
             rss_bytes: agg.rss_bytes,
             metrics_status: agg.metrics_status,
             top_process,
-            panes: win_panes,
+            pane_ids,
+            pane_indices: win_panes,
         });
     }
 
@@ -780,13 +906,12 @@ fn build_session_tabs(
             continue;
         }
         let win_panes = panes_by_window.remove(wid).unwrap_or_default();
-        let agg = summarize_panes(&win_panes);
-        let top_process = pick_top_process(&win_panes);
-        let win_index = win_panes.first().and_then(|p| p.window_index);
-        let win_label = win_panes
-            .first()
-            .map(|p| p.window_label.as_str())
-            .unwrap_or("");
+        let agg = summarize_panes(all_panes, &win_panes, session_incomplete);
+        let top_process = pick_top_process(all_panes, &win_panes);
+        let pane_ids = collect_pane_ids(all_panes, &win_panes);
+        let first_pane = win_panes.first().and_then(|&idx| all_panes.get(idx));
+        let win_index = first_pane.and_then(|p| p.window_index);
+        let win_label = first_pane.map(|p| p.window_label.as_str()).unwrap_or("");
         let label = format_tab_label(win_label, win_index, Some(wid), false);
         out.push(TabMetrics {
             tab_key: wid.to_string(),
@@ -804,13 +929,15 @@ fn build_session_tabs(
             rss_bytes: agg.rss_bytes,
             metrics_status: agg.metrics_status,
             top_process,
-            panes: win_panes,
+            pane_ids,
+            pane_indices: win_panes,
         });
     }
 
     if !detached_panes.is_empty() {
-        let agg = summarize_panes(&detached_panes);
-        let top_process = pick_top_process(&detached_panes);
+        let agg = summarize_panes(all_panes, &detached_panes, session_incomplete);
+        let top_process = pick_top_process(all_panes, &detached_panes);
+        let pane_ids = collect_pane_ids(all_panes, &detached_panes);
         out.push(TabMetrics {
             tab_key: format!("detached:{session_id}"),
             session_id: session_id.to_string(),
@@ -827,13 +954,15 @@ fn build_session_tabs(
             rss_bytes: agg.rss_bytes,
             metrics_status: agg.metrics_status,
             top_process,
-            panes: detached_panes,
+            pane_ids,
+            pane_indices: detached_panes,
         });
     }
 
     if !unplaced_panes.is_empty() {
-        let agg = summarize_panes(&unplaced_panes);
-        let top_process = pick_top_process(&unplaced_panes);
+        let agg = summarize_panes(all_panes, &unplaced_panes, session_incomplete);
+        let top_process = pick_top_process(all_panes, &unplaced_panes);
+        let pane_ids = collect_pane_ids(all_panes, &unplaced_panes);
         out.push(TabMetrics {
             tab_key: format!("unplaced:{session_id}"),
             session_id: session_id.to_string(),
@@ -850,7 +979,8 @@ fn build_session_tabs(
             rss_bytes: agg.rss_bytes,
             metrics_status: agg.metrics_status,
             top_process,
-            panes: unplaced_panes,
+            pane_ids,
+            pane_indices: unplaced_panes,
         });
     }
 
@@ -1151,7 +1281,7 @@ mod tests {
         ]);
 
         let mut tracker = PidIdentityTracker::new();
-        let snap = aggregate(Some(&rex), &sys, None, 800, &mut tracker);
+        let snap = aggregate(Some(&rex), &sys, None, 800, false, &mut tracker);
 
         assert_eq!(snap.panes.len(), 1);
         let pane = &snap.panes[0];
@@ -1188,7 +1318,7 @@ mod tests {
         ]);
 
         let mut tracker = PidIdentityTracker::new();
-        let snap = aggregate(Some(&rex), &sys, None, 999, &mut tracker);
+        let snap = aggregate(Some(&rex), &sys, None, 999, false, &mut tracker);
 
         let outer = snap.panes.iter().find(|p| p.block_id == "block:a").unwrap();
         let inner = snap.panes.iter().find(|p| p.block_id == "block:b").unwrap();
@@ -1219,13 +1349,13 @@ mod tests {
 
         // Refresh 1: valid (pid=100, start_time=10).
         let sys1 = sys_snapshot(vec![sys_proc(100, Some(1), "zsh", 10, 1.0, 1000)]);
-        let snap1 = aggregate(Some(&rex), &sys1, None, 999, &mut tracker);
+        let snap1 = aggregate(Some(&rex), &sys1, None, 999, false, &mut tracker);
         assert_eq!(snap1.panes[0].process_count, Some(1));
         assert_eq!(snap1.panes[0].status, PaneStatus::Running);
 
         // Refresh 2: same PID, same name, different start_time => rejected & invalidated.
         let sys2 = sys_snapshot(vec![sys_proc(100, Some(1), "zsh", 999, 50.0, 99999)]);
-        let snap2 = aggregate(Some(&rex), &sys2, None, 999, &mut tracker);
+        let snap2 = aggregate(Some(&rex), &sys2, None, 999, false, &mut tracker);
         assert_eq!(snap2.panes[0].status, PaneStatus::Unavailable);
         assert_eq!(snap2.panes[0].metrics_status, MetricsStatus::Unavailable);
         assert_eq!(snap2.panes[0].process_count, None);
@@ -1234,10 +1364,10 @@ mod tests {
         assert_eq!(snap2.panes[0].foreground_process, "(unavailable)");
 
         // Refresh 3 & 4: unchanged Rex metadata => MUST stay rejected, never re-accepted.
-        let snap3 = aggregate(Some(&rex), &sys2, None, 999, &mut tracker);
+        let snap3 = aggregate(Some(&rex), &sys2, None, 999, false, &mut tracker);
         assert_eq!(snap3.panes[0].status, PaneStatus::Unavailable);
         assert_eq!(snap3.panes[0].process_count, None);
-        let snap4 = aggregate(Some(&rex), &sys1, None, 999, &mut tracker);
+        let snap4 = aggregate(Some(&rex), &sys1, None, 999, false, &mut tracker);
         assert_eq!(snap4.panes[0].status, PaneStatus::Unavailable);
         assert_eq!(snap4.panes[0].process_count, None);
 
@@ -1253,18 +1383,25 @@ mod tests {
             ..RexSnapshot::default()
         };
         let sys_new = sys_snapshot(vec![sys_proc(200, Some(1), "zsh", 1200, 0.0, 5000)]);
-        let snap5 = aggregate(Some(&rex_new), &sys_new, None, 999, &mut tracker);
+        let snap5 = aggregate(Some(&rex_new), &sys_new, None, 999, false, &mut tracker);
         assert_eq!(snap5.panes[0].status, PaneStatus::Running);
         assert_eq!(snap5.panes[0].cpu_percent, Some(0.0));
         assert_eq!(snap5.panes[0].rss_bytes, Some(5000));
 
         // Transient disappearance followed by reused PID with same name stays rejected.
         let mut tracker_vanish = PidIdentityTracker::new();
-        let _ = aggregate(Some(&rex), &sys1, None, 999, &mut tracker_vanish);
+        let _ = aggregate(Some(&rex), &sys1, None, 999, false, &mut tracker_vanish);
         let sys_empty = sys_snapshot(vec![]);
-        let snap_gone = aggregate(Some(&rex), &sys_empty, None, 999, &mut tracker_vanish);
+        let snap_gone = aggregate(
+            Some(&rex),
+            &sys_empty,
+            None,
+            999,
+            false,
+            &mut tracker_vanish,
+        );
         assert_eq!(snap_gone.panes[0].status, PaneStatus::Unavailable);
-        let snap_reused = aggregate(Some(&rex), &sys2, None, 999, &mut tracker_vanish);
+        let snap_reused = aggregate(Some(&rex), &sys2, None, 999, false, &mut tracker_vanish);
         assert_eq!(snap_reused.panes[0].status, PaneStatus::Unavailable);
         assert_eq!(snap_reused.panes[0].process_count, None);
 
@@ -1272,11 +1409,11 @@ mod tests {
         let mut tracker2 = PidIdentityTracker::new();
         let sys3 = sys_snapshot(vec![sys_proc(100, Some(1), "nginx", 500, 10.0, 20000)]);
         assert_eq!(
-            aggregate(Some(&rex), &sys3, None, 999, &mut tracker2).panes[0].status,
+            aggregate(Some(&rex), &sys3, None, 999, false, &mut tracker2).panes[0].status,
             PaneStatus::Unavailable
         );
         assert_eq!(
-            aggregate(Some(&rex), &sys1, None, 999, &mut tracker2).panes[0].status,
+            aggregate(Some(&rex), &sys1, None, 999, false, &mut tracker2).panes[0].status,
             PaneStatus::Unavailable
         );
 
@@ -1302,7 +1439,7 @@ mod tests {
             ..RexSnapshot::default()
         };
         let mut tracker3 = PidIdentityTracker::new();
-        let snap_exit = aggregate(Some(&rex_exited), &sys1, None, 999, &mut tracker3);
+        let snap_exit = aggregate(Some(&rex_exited), &sys1, None, 999, false, &mut tracker3);
         assert_eq!(snap_exit.panes[0].status, PaneStatus::Exited);
         assert_eq!(snap_exit.panes[0].metrics_status, MetricsStatus::Verified);
         assert_eq!(snap_exit.panes[0].foreground_process, "(exited)");
@@ -1342,7 +1479,7 @@ mod tests {
 
         let sys = sys_snapshot(vec![sys_proc(200, Some(1), "fish", 50, 0.0, 8_000_000)]);
         let mut tracker = PidIdentityTracker::new();
-        let snap = aggregate(Some(&rex), &sys, None, 999, &mut tracker);
+        let snap = aggregate(Some(&rex), &sys, None, 999, false, &mut tracker);
 
         assert!(snap.partial_discovery);
         assert_eq!(snap.warnings.len(), 1);
@@ -1478,7 +1615,7 @@ mod tests {
         ]);
 
         let mut tracker = PidIdentityTracker::new();
-        let snap = aggregate(Some(&rex), &sys, None, 999, &mut tracker);
+        let snap = aggregate(Some(&rex), &sys, None, 999, false, &mut tracker);
 
         assert_eq!(snap.rex_totals.session_count, 2);
         assert_eq!(snap.rex_totals.tab_count, 4);
@@ -1550,7 +1687,7 @@ mod tests {
         ]);
 
         let mut tracker = PidIdentityTracker::new();
-        let snap = aggregate(Some(&rex), &sys, None, 999, &mut tracker);
+        let snap = aggregate(Some(&rex), &sys, None, 999, false, &mut tracker);
         assert_eq!(snap.panes[0].root_pid, Some(501));
         assert_eq!(snap.panes[0].process_count, Some(2));
         assert_eq!(snap.panes[0].rss_bytes, Some(84_000));
@@ -1598,7 +1735,14 @@ mod tests {
         ]);
 
         let mut tracker = PidIdentityTracker::new();
-        let snap = aggregate(Some(&rex), &sys, Some("block:self"), 250, &mut tracker);
+        let snap = aggregate(
+            Some(&rex),
+            &sys,
+            Some("block:self"),
+            250,
+            false,
+            &mut tracker,
+        );
 
         assert_eq!(snap.own_pane.as_ref().unwrap().block_id, "block:self");
         assert_eq!(snap.sessions.len(), 2);
@@ -1622,5 +1766,245 @@ mod tests {
         assert!(det.is_detached);
         assert_eq!(det.status, PaneStatus::Running);
         assert_eq!(det.process_count, Some(1));
+    }
+
+    #[test]
+    fn preserves_pid_identities_across_none_and_partial_snapshots_and_prunes_after_removal() {
+        let mut tracker = PidIdentityTracker::new();
+        let full_rex = RexSnapshot {
+            host_id: "h1".to_string(),
+            topology_complete: Some(true),
+            sessions: vec![RexSession {
+                session_id: "session:1".to_string(),
+                label: "work".to_string(),
+                blocks_complete: Some(true),
+                blocks: vec![term_block("block:1", "sh", Some(rex_proc(100, "zsh")))],
+                ..RexSession::default()
+            }],
+            ..RexSnapshot::default()
+        };
+        let sys_ok = sys_snapshot(vec![sys_proc(100, Some(1), "zsh", 10, 1.0, 1000)]);
+        let sys_reused = sys_snapshot(vec![sys_proc(100, Some(1), "zsh", 999, 80.0, 50_000)]);
+
+        // Establish verified identity, then trigger PID reuse rejection.
+        assert_eq!(
+            aggregate(Some(&full_rex), &sys_ok, None, 999, false, &mut tracker).panes[0].status,
+            PaneStatus::Running
+        );
+        assert_eq!(
+            aggregate(Some(&full_rex), &sys_reused, None, 999, false, &mut tracker).panes[0].status,
+            PaneStatus::Unavailable
+        );
+        assert_eq!(tracker.tracked_block_count(), 1);
+
+        // 1. Rex unreachable (None) must preserve invalidated state and report Unavailable totals.
+        let snap_none = aggregate(None, &sys_reused, None, 999, true, &mut tracker);
+        assert!(snap_none.partial_discovery);
+        assert_eq!(
+            snap_none.rex_totals.metrics_status,
+            MetricsStatus::Unavailable
+        );
+        assert_eq!(snap_none.rex_totals.cpu_percent, None);
+        assert_eq!(tracker.tracked_block_count(), 1);
+
+        // 2. Incomplete server topology omitting session:1 must NOT prune block:1.
+        let incomplete_top = RexSnapshot {
+            host_id: "h1".to_string(),
+            topology_complete: Some(false),
+            sessions: vec![],
+            ..RexSnapshot::default()
+        };
+        let _ = aggregate(
+            Some(&incomplete_top),
+            &sys_reused,
+            None,
+            999,
+            false,
+            &mut tracker,
+        );
+        assert_eq!(tracker.tracked_block_count(), 1);
+
+        // 3. Session present with incomplete block list omitting block:1 must NOT prune block:1.
+        let incomplete_blocks = RexSnapshot {
+            host_id: "h1".to_string(),
+            topology_complete: Some(true),
+            sessions: vec![RexSession {
+                session_id: "session:1".to_string(),
+                label: "work".to_string(),
+                partial: true,
+                blocks_complete: Some(false),
+                blocks: vec![],
+                ..RexSession::default()
+            }],
+            ..RexSnapshot::default()
+        };
+        let snap_inc = aggregate(
+            Some(&incomplete_blocks),
+            &sys_reused,
+            None,
+            999,
+            false,
+            &mut tracker,
+        );
+        assert_eq!(tracker.tracked_block_count(), 1);
+        assert_eq!(
+            snap_inc.sessions[0].metrics_status,
+            MetricsStatus::Unavailable
+        );
+        assert_eq!(snap_inc.sessions[0].cpu_percent, None);
+
+        // 4. Stale topology snapshot must NOT prune block:1 even if omitted.
+        let empty_complete = RexSnapshot {
+            host_id: "h1".to_string(),
+            topology_complete: Some(true),
+            sessions: vec![RexSession {
+                session_id: "session:1".to_string(),
+                label: "work".to_string(),
+                blocks_complete: Some(true),
+                blocks: vec![],
+                ..RexSession::default()
+            }],
+            ..RexSnapshot::default()
+        };
+        let _ = aggregate(
+            Some(&empty_complete),
+            &sys_reused,
+            None,
+            999,
+            true,
+            &mut tracker,
+        );
+        assert_eq!(tracker.tracked_block_count(), 1);
+
+        // 5. After recovery with unchanged Rex metadata, reused PID must STILL be rejected.
+        let snap_recovered =
+            aggregate(Some(&full_rex), &sys_reused, None, 999, false, &mut tracker);
+        assert_eq!(snap_recovered.panes[0].status, PaneStatus::Unavailable);
+        assert_eq!(
+            snap_recovered.panes[0].metrics_status,
+            MetricsStatus::Unavailable
+        );
+
+        // 6. Authoritative complete snapshot confirming block removal prunes tracker state.
+        let snap_removed = aggregate(
+            Some(&empty_complete),
+            &sys_ok,
+            None,
+            999,
+            false,
+            &mut tracker,
+        );
+        assert_eq!(tracker.tracked_block_count(), 0);
+        assert_eq!(
+            snap_removed.sessions[0].metrics_status,
+            MetricsStatus::Verified
+        );
+        assert_eq!(snap_removed.sessions[0].cpu_percent, Some(0.0));
+        assert_eq!(
+            snap_removed.rex_totals.metrics_status,
+            MetricsStatus::Verified
+        );
+    }
+
+    #[test]
+    fn propagates_completeness_for_empty_incomplete_stale_and_bounded_warnings() {
+        let mut tracker = PidIdentityTracker::new();
+        let sys = sys_snapshot(vec![sys_proc(10, Some(1), "zsh", 1, 2.5, 1024)]);
+
+        let mut warnings = Vec::new();
+        for i in 0..45 {
+            warnings.push(format!("warn-{i}"));
+        }
+
+        let rex = RexSnapshot {
+            host_id: "h1".to_string(),
+            topology_complete: Some(true),
+            warnings,
+            sessions: vec![
+                RexSession {
+                    session_id: "session:ok".to_string(),
+                    label: "ok".to_string(),
+                    blocks_complete: Some(true),
+                    windows: vec![RexWindow {
+                        window_id: "window:ok1".to_string(),
+                        label: "main".to_string(),
+                        index: 1,
+                        is_active: true,
+                        ..RexWindow::default()
+                    }],
+                    blocks: vec![RexBlock {
+                        window_id: Some("window:ok1".to_string()),
+                        ..term_block("block:ok", "sh", Some(rex_proc(10, "zsh")))
+                    }],
+                    ..RexSession::default()
+                },
+                RexSession {
+                    session_id: "session:partial".to_string(),
+                    label: "partial".to_string(),
+                    partial: true,
+                    blocks_complete: Some(false),
+                    windows: vec![RexWindow {
+                        window_id: "window:empty-inc".to_string(),
+                        label: "lost-tab".to_string(),
+                        index: 1,
+                        ..RexWindow::default()
+                    }],
+                    blocks: vec![],
+                    ..RexSession::default()
+                },
+            ],
+            ..RexSnapshot::default()
+        };
+
+        let snap = aggregate(Some(&rex), &sys, None, 999, false, &mut tracker);
+        assert!(snap.partial_discovery);
+        assert_eq!(snap.warnings.len(), crate::rex::MAX_WARNINGS + 1);
+        assert!(snap.warnings.last().unwrap().contains("13 more warnings"));
+
+        let ok_session = snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "session:ok")
+            .unwrap();
+        assert_eq!(ok_session.metrics_status, MetricsStatus::Verified);
+
+        let inc_session = snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "session:partial")
+            .unwrap();
+        assert_eq!(inc_session.metrics_status, MetricsStatus::Unavailable);
+        assert_eq!(inc_session.process_count, None);
+        assert_eq!(inc_session.cpu_percent, None);
+        assert_eq!(inc_session.rss_bytes, None);
+
+        let inc_tab = snap
+            .tabs
+            .iter()
+            .find(|t| t.tab_key == "window:empty-inc")
+            .unwrap();
+        assert_eq!(inc_tab.metrics_status, MetricsStatus::Unavailable);
+        assert_eq!(inc_tab.rss_bytes, None);
+
+        assert_eq!(snap.rex_totals.metrics_status, MetricsStatus::Partial);
+        assert_eq!(snap.rex_totals.rss_bytes, Some(1024));
+        assert_eq!(snap.rex_totals.process_count, Some(1));
+
+        // Stale topology turns verified panes/tabs/sessions/totals into Partial while keeping values visible.
+        let stale_snap = aggregate(Some(&rex), &sys, None, 999, true, &mut tracker);
+        let ok_pane_stale = stale_snap
+            .panes
+            .iter()
+            .find(|p| p.block_id == "block:ok")
+            .unwrap();
+        assert_eq!(ok_pane_stale.metrics_status, MetricsStatus::Partial);
+        assert_eq!(ok_pane_stale.rss_bytes, Some(1024));
+        assert_eq!(stale_snap.rex_totals.metrics_status, MetricsStatus::Partial);
+        let ok_session_stale = stale_snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "session:ok")
+            .unwrap();
+        assert_eq!(ok_session_stale.metrics_status, MetricsStatus::Partial);
     }
 }

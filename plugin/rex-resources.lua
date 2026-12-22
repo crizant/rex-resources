@@ -49,7 +49,10 @@ local function find_monitor_in_view(session_id, view)
     return nil
   end
   local bin_name = basename(config.binary)
+  local active_window_id = view.active_window_id
   for _, window in ipairs(view.windows or {}) do
+    local is_active_window = (active_window_id ~= nil and active_window_id == window.window_id)
+    local focused_block_id = window.focused_block_id
     for _, layer in ipairs(window.layers or {}) do
       for _, block in ipairs(layer.blocks or {}) do
         local matched = (block.label == config.label)
@@ -67,7 +70,10 @@ local function find_monitor_in_view(session_id, view)
             window_id = window.window_id,
             layer_id = layer.layer_id,
             layer_kind = layer.kind,
+            layer_state = layer.state,
             block_id = block.block_id,
+            is_active_window = is_active_window,
+            is_focused = (focused_block_id ~= nil and focused_block_id == block.block_id),
           }
         end
       end
@@ -81,7 +87,7 @@ local function find_existing_monitor(preferred_session_id)
     local view = rex.call("session.view", { session_id = preferred_session_id })
     local found = find_monitor_in_view(preferred_session_id, view)
     if found then
-      return found
+      return found, preferred_session_id
     end
   end
 
@@ -108,7 +114,29 @@ local function find_existing_monitor(preferred_session_id)
   return nil, first_session_id
 end
 
-local function focus_existing(ctx, found)
+local function maybe_select_target(ctx, found)
+  local needs_select = (ctx.session_id ~= found.session_id) or (not found.is_active_window)
+  if needs_select and ctx.client_id ~= nil then
+    local sel_args = { session_id = found.session_id }
+    if found.window_id ~= nil then
+      sel_args.window_id = found.window_id
+    end
+    pcall(rex.client.queue, "session.select", sel_args)
+  end
+end
+
+local function result_for(found, action, reused)
+  return {
+    action = action,
+    block_id = found.block_id,
+    session_id = found.session_id,
+    window_id = found.window_id,
+    layer_id = found.layer_id,
+    reused = reused,
+  }
+end
+
+local function focus_or_restore(ctx, found, action)
   if found.layer_kind == "floating" and found.layer_id then
     local ok, err = rex.call("session.set_layer_state", {
       session_id = found.session_id,
@@ -129,21 +157,57 @@ local function focus_existing(ctx, found)
     end
   end
 
-  if ctx.session_id ~= found.session_id and ctx.client_id ~= nil then
-    local sel_args = { session_id = found.session_id }
-    if found.window_id ~= nil then
-      sel_args.window_id = found.window_id
+  maybe_select_target(ctx, found)
+  return result_for(found, action, true)
+end
+
+local function hide_or_close(found)
+  if found.layer_kind == "floating" and found.layer_id then
+    local ok = rex.call("session.set_layer_state", {
+      session_id = found.session_id,
+      layer_id = found.layer_id,
+      state = "minimized",
+    })
+    if ok then
+      return result_for(found, "minimized", true)
     end
-    pcall(rex.client.queue, "session.select", sel_args)
+    -- Fallback when minimizing fails (e.g., last visible layer in the window).
+    local closed, close_err = rex.call("session.close_layer", {
+      session_id = found.session_id,
+      layer_id = found.layer_id,
+    })
+    if not closed then
+      error("failed to close rex-resources layer: " .. tostring(close_err), 0)
+    end
+    return result_for(found, "closed", true)
   end
 
-  return {
-    block_id = found.block_id,
+  local closed, close_err = rex.call("block.close", {
     session_id = found.session_id,
-    window_id = found.window_id,
-    layer_id = found.layer_id,
-    reused = true,
-  }
+    block_id = found.block_id,
+  })
+  if not closed then
+    error("failed to close rex-resources pane: " .. tostring(close_err), 0)
+  end
+  return result_for(found, "closed", true)
+end
+
+local function toggle_existing(ctx, found)
+  if found.layer_state == "minimized" then
+    return focus_or_restore(ctx, found, "restored")
+  end
+
+  local same_session = (ctx.session_id == nil and found.session_id == nil)
+    or (ctx.session_id == found.session_id)
+  local currently_focused = same_session
+    and found.is_active_window
+    and (found.is_focused or (ctx.block_id ~= nil and ctx.block_id == found.block_id))
+
+  if currently_focused then
+    return hide_or_close(found)
+  end
+
+  return focus_or_restore(ctx, found, "focused")
 end
 
 local function build_command()
@@ -177,6 +241,7 @@ local function open_new_monitor(target_session_id)
   })
   if created then
     return {
+      action = "opened",
       block_id = created.block_ids and created.block_ids[1] or nil,
       session_id = target_session_id,
       layer_id = created.layer_id,
@@ -196,6 +261,7 @@ local function open_new_monitor(target_session_id)
     )
   end
   return {
+    action = "opened",
     block_id = win.block_ids and win.block_ids[1] or nil,
     session_id = target_session_id,
     window_id = win.window_id,
@@ -207,13 +273,13 @@ rex.action({
   name = ACTION_NAME,
   title = "Resources: Open Monitor",
   category = "Resources",
-  description = "Open rex-resources in a floating terminal layer (focuses existing instance if open)",
-  keywords = "cpu memory rss monitor process top htop resources",
+  description = "Toggle rex-resources floating monitor (open, focus, minimize, or restore)",
+  keywords = "cpu memory rss monitor process top htop resources toggle",
   run = function(ctx, _args)
     ctx = ctx or {}
     local found, first_session_id = find_existing_monitor(ctx.session_id)
     if found then
-      return focus_existing(ctx, found)
+      return toggle_existing(ctx, found)
     end
 
     local target_session_id = ctx.session_id or first_session_id

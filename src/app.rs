@@ -228,21 +228,24 @@ impl App {
     }
 
     pub fn apply_snapshot(&mut self, snapshot: MonitorSnapshot) {
-        let live_panes: HashSet<&str> =
-            snapshot.panes.iter().map(|p| p.block_id.as_str()).collect();
-        let live_tabs: HashSet<&str> = snapshot.tabs.iter().map(|t| t.tab_key.as_str()).collect();
-        let live_sessions: HashSet<&str> = snapshot
-            .sessions
-            .iter()
-            .map(|s| s.session_id.as_str())
-            .collect();
+        if !snapshot.partial_discovery {
+            let live_panes: HashSet<&str> =
+                snapshot.panes.iter().map(|p| p.block_id.as_str()).collect();
+            let live_tabs: HashSet<&str> =
+                snapshot.tabs.iter().map(|t| t.tab_key.as_str()).collect();
+            let live_sessions: HashSet<&str> = snapshot
+                .sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect();
 
-        self.expanded_panes
-            .retain(|id| live_panes.contains(id.as_str()));
-        self.expanded_tabs
-            .retain(|id| live_tabs.contains(id.as_str()));
-        self.expanded_sessions
-            .retain(|id| live_sessions.contains(id.as_str()));
+            self.expanded_panes
+                .retain(|id| live_panes.contains(id.as_str()));
+            self.expanded_tabs
+                .retain(|id| live_tabs.contains(id.as_str()));
+            self.expanded_sessions
+                .retain(|id| live_sessions.contains(id.as_str()));
+        }
 
         self.snapshot = snapshot;
         self.last_sample_at = Some(Instant::now());
@@ -281,21 +284,19 @@ impl App {
                     .snapshot
                     .tabs
                     .iter()
-                    .filter(|t| needle.is_empty() || tab_matches(t, &needle))
+                    .filter(|t| needle.is_empty() || tab_matches(t, &self.snapshot.panes, &needle))
                     .collect();
                 sort_tabs(&mut tabs, self.sort_field, self.sort_order);
 
                 for tab in tabs {
                     let expanded = self.expanded_tabs.contains(&tab.tab_key);
-                    let matching_panes: Vec<&PaneMetrics> = tab
-                        .panes
-                        .iter()
-                        .filter(|p| {
-                            needle.is_empty()
-                                || tab_header_matches(tab, &needle)
-                                || pane_matches(p, &needle)
-                        })
-                        .collect();
+                    let header_matched = tab_header_matches(tab, &needle);
+                    let matching_panes: Vec<&PaneMetrics> =
+                        resolve_panes(&self.snapshot.panes, &tab.pane_indices)
+                            .filter(|p| {
+                                needle.is_empty() || header_matched || pane_matches(p, &needle)
+                            })
+                            .collect();
                     let expandable = !matching_panes.is_empty();
 
                     rows.push(VisibleRow {
@@ -331,21 +332,21 @@ impl App {
                     .snapshot
                     .sessions
                     .iter()
-                    .filter(|s| needle.is_empty() || session_matches(s, &needle))
+                    .filter(|s| {
+                        needle.is_empty() || session_matches(s, &self.snapshot.panes, &needle)
+                    })
                     .collect();
                 sort_sessions(&mut sessions, self.sort_field, self.sort_order);
 
                 for session in sessions {
                     let expanded = self.expanded_sessions.contains(&session.session_id);
-                    let matching_panes: Vec<&PaneMetrics> = session
-                        .panes
-                        .iter()
-                        .filter(|p| {
-                            needle.is_empty()
-                                || session.label.to_ascii_lowercase().contains(&needle)
-                                || pane_matches(p, &needle)
-                        })
-                        .collect();
+                    let header_matched = session.label.to_ascii_lowercase().contains(&needle);
+                    let matching_panes: Vec<&PaneMetrics> =
+                        resolve_panes(&self.snapshot.panes, &session.pane_indices)
+                            .filter(|p| {
+                                needle.is_empty() || header_matched || pane_matches(p, &needle)
+                            })
+                            .collect();
                     let expandable = !matching_panes.is_empty();
 
                     rows.push(VisibleRow {
@@ -574,7 +575,7 @@ impl App {
                             .snapshot
                             .tabs
                             .iter()
-                            .find(|t| t.panes.iter().any(|p| p.block_id == block_id))
+                            .find(|t| t.pane_ids.iter().any(|id| id == &block_id))
                             .map(|t| RowId::Tab(t.tab_key.clone())),
                         ViewMode::Sessions => self
                             .snapshot
@@ -651,11 +652,10 @@ impl App {
                     self.set_notice("Cannot jump: detached blocks have no tab");
                     return None;
                 }
-                let placed: Vec<&PaneMetrics> = tab
-                    .panes
-                    .iter()
-                    .filter(|p| !p.is_detached && p.window_id.is_some())
-                    .collect();
+                let placed: Vec<&PaneMetrics> =
+                    resolve_panes(&self.snapshot.panes, &tab.pane_indices)
+                        .filter(|p| !p.is_detached && p.window_id.is_some())
+                        .collect();
                 let target_pane = placed
                     .iter()
                     .copied()
@@ -684,11 +684,10 @@ impl App {
                     .sessions
                     .iter()
                     .find(|s| &s.session_id == session_id)?;
-                let placed: Vec<&PaneMetrics> = session
-                    .panes
-                    .iter()
-                    .filter(|p| !p.is_detached && p.window_id.is_some())
-                    .collect();
+                let placed: Vec<&PaneMetrics> =
+                    resolve_panes(&self.snapshot.panes, &session.pane_indices)
+                        .filter(|p| !p.is_detached && p.window_id.is_some())
+                        .collect();
                 let target = placed
                     .iter()
                     .copied()
@@ -976,13 +975,21 @@ fn tab_header_matches(tab: &TabMetrics, needle: &str) -> bool {
         || index_matches(tab.window_index, needle)
 }
 
-fn tab_matches(tab: &TabMetrics, needle: &str) -> bool {
-    tab_header_matches(tab, needle) || tab.panes.iter().any(|p| pane_matches(p, needle))
+fn resolve_panes<'a>(
+    all_panes: &'a [PaneMetrics],
+    indices: &'a [usize],
+) -> impl Iterator<Item = &'a PaneMetrics> {
+    indices.iter().filter_map(|&idx| all_panes.get(idx))
 }
 
-fn session_matches(session: &SessionMetrics, needle: &str) -> bool {
+fn tab_matches(tab: &TabMetrics, all_panes: &[PaneMetrics], needle: &str) -> bool {
+    tab_header_matches(tab, needle)
+        || resolve_panes(all_panes, &tab.pane_indices).any(|p| pane_matches(p, needle))
+}
+
+fn session_matches(session: &SessionMetrics, all_panes: &[PaneMetrics], needle: &str) -> bool {
     session.label.to_ascii_lowercase().contains(needle)
-        || session.panes.iter().any(|p| pane_matches(p, needle))
+        || resolve_panes(all_panes, &session.pane_indices).any(|p| pane_matches(p, needle))
 }
 
 fn tree_matches(node: &ProcessNode, needle: &str) -> bool {
@@ -1240,7 +1247,8 @@ mod tests {
                     rss_bytes: Some(300_000),
                     metrics_status: MetricsStatus::Verified,
                     top_process: "cargo".to_string(),
-                    panes: vec![pane_a.clone(), pane_c.clone()],
+                    pane_ids: vec!["block:a".to_string(), "block:c".to_string()],
+                    pane_indices: vec![0, 1],
                 },
                 SessionMetrics {
                     session_id: "session:2".to_string(),
@@ -1255,7 +1263,8 @@ mod tests {
                     rss_bytes: Some(500_000),
                     metrics_status: MetricsStatus::Verified,
                     top_process: "node".to_string(),
-                    panes: vec![pane_b.clone()],
+                    pane_ids: vec!["block:b".to_string()],
+                    pane_indices: vec![2],
                 },
             ],
             tabs: vec![
@@ -1275,7 +1284,8 @@ mod tests {
                     rss_bytes: Some(200_000),
                     metrics_status: MetricsStatus::Verified,
                     top_process: "cargo".to_string(),
-                    panes: vec![pane_a.clone()],
+                    pane_ids: vec!["block:a".to_string()],
+                    pane_indices: vec![0],
                 },
                 TabMetrics {
                     tab_key: "window:1b".to_string(),
@@ -1293,7 +1303,8 @@ mod tests {
                     rss_bytes: Some(100_000),
                     metrics_status: MetricsStatus::Verified,
                     top_process: "pytest".to_string(),
-                    panes: vec![pane_c.clone()],
+                    pane_ids: vec!["block:c".to_string()],
+                    pane_indices: vec![1],
                 },
                 TabMetrics {
                     tab_key: "window:2".to_string(),
@@ -1311,7 +1322,8 @@ mod tests {
                     rss_bytes: Some(500_000),
                     metrics_status: MetricsStatus::Verified,
                     top_process: "node".to_string(),
-                    panes: vec![pane_b.clone()],
+                    pane_ids: vec!["block:b".to_string()],
+                    pane_indices: vec![2],
                 },
             ],
             panes: vec![pane_a, pane_c, pane_b],
@@ -1481,5 +1493,36 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter));
         assert!(matches!(action, AppAction::Jump(t) if t.block_id.as_deref() == Some("block:b")));
         assert_eq!(app.handle_key(ctrl_key('c')), AppAction::Quit);
+    }
+
+    #[test]
+    fn preserves_expanded_state_across_partial_snapshots() {
+        let mut app = App::new(&Config::default());
+        app.apply_snapshot(sample_snapshot(false));
+        app.expanded_panes.insert("block:a".to_string());
+        app.expanded_tabs.insert("window:1".to_string());
+        app.expanded_sessions.insert("session:1".to_string());
+
+        let mut partial = sample_snapshot(false);
+        partial.partial_discovery = true;
+        partial.panes.clear();
+        partial.tabs.clear();
+        partial.sessions.clear();
+        app.apply_snapshot(partial);
+
+        assert!(app.expanded_panes.contains("block:a"));
+        assert!(app.expanded_tabs.contains("window:1"));
+        assert!(app.expanded_sessions.contains("session:1"));
+
+        let mut complete_empty = sample_snapshot(false);
+        complete_empty.partial_discovery = false;
+        complete_empty.panes.clear();
+        complete_empty.tabs.clear();
+        complete_empty.sessions.clear();
+        app.apply_snapshot(complete_empty);
+
+        assert!(app.expanded_panes.is_empty());
+        assert!(app.expanded_tabs.is_empty());
+        assert!(app.expanded_sessions.is_empty());
     }
 }

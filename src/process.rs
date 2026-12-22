@@ -1,4 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -202,6 +205,127 @@ impl<'a> ProcessTable<'a> {
         }
 
         visited
+    }
+}
+
+pub enum SamplerCommand {
+    SetSuspended(bool),
+    SampleNow,
+    Shutdown,
+}
+
+pub struct ProcessSamplerWorker {
+    cmd_tx: Sender<SamplerCommand>,
+    snap_rx: Receiver<SystemSnapshot>,
+    host_name: String,
+    logical_cores: usize,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ProcessSamplerWorker {
+    pub fn spawn(refresh_interval: Duration) -> Self {
+        let mut sampler = ProcessSampler::new();
+        let host_name = sampler.host_name().to_string();
+        let logical_cores = sampler.logical_cores();
+        sampler.warmup();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (snap_tx, snap_rx) = mpsc::channel();
+
+        let handle = thread::Builder::new()
+            .name("sys-sampler".to_string())
+            .spawn(move || sampler_loop(sampler, refresh_interval, cmd_rx, snap_tx))
+            .expect("failed to spawn sys-sampler thread");
+
+        Self {
+            cmd_tx,
+            snap_rx,
+            host_name,
+            logical_cores,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn host_name(&self) -> &str {
+        &self.host_name
+    }
+
+    pub fn logical_cores(&self) -> usize {
+        self.logical_cores
+    }
+
+    pub fn send(&self, cmd: SamplerCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Returns the newest available snapshot, discarding older queued ones.
+    pub fn try_recv_latest(&self) -> Option<SystemSnapshot> {
+        let mut latest = None;
+        while let Ok(snap) = self.snap_rx.try_recv() {
+            latest = Some(snap);
+        }
+        latest
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.cmd_tx.send(SamplerCommand::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ProcessSamplerWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn sampler_loop(
+    mut sampler: ProcessSampler,
+    refresh_interval: Duration,
+    cmd_rx: Receiver<SamplerCommand>,
+    snap_tx: Sender<SystemSnapshot>,
+) {
+    let mut suspended = false;
+    let mut next_sample = Instant::now() + Duration::from_millis(250).min(refresh_interval);
+
+    loop {
+        let now = Instant::now();
+        if !suspended && now >= next_sample {
+            let snap = sampler.sample();
+            if snap_tx.send(snap).is_err() {
+                break;
+            }
+            next_sample = Instant::now() + refresh_interval;
+        }
+
+        let recv_result = if suspended {
+            match cmd_rx.recv() {
+                Ok(cmd) => Ok(cmd),
+                Err(_) => Err(RecvTimeoutError::Disconnected),
+            }
+        } else {
+            let wait = next_sample.saturating_duration_since(Instant::now());
+            cmd_rx.recv_timeout(wait)
+        };
+
+        match recv_result {
+            Ok(SamplerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(SamplerCommand::SetSuspended(flag)) => {
+                if suspended && !flag {
+                    // Warm up baselines only briefly after a pause/minimize so deltas stay accurate.
+                    next_sample = Instant::now();
+                }
+                suspended = flag;
+            }
+            Ok(SamplerCommand::SampleNow) => {
+                if !suspended {
+                    next_sample = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 

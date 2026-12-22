@@ -7,8 +7,10 @@ on:
   pull_request:
 
 jobs:
-  check-and-build:
+  ci:
     runs-on: macos-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -30,17 +32,66 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package release archive
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          mkdir -p dist/rex-resources
-          cp target/release/rex-resources dist/rex-resources/
-          cp plugin/rex-resources.lua LICENSE README.md dist/rex-resources/
-          tar -czf "dist/rex-resources-${GITHUB_REF_NAME}-macos.tar.gz" -C dist rex-resources
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: ci
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Upload release archive artifact
-        if: startsWith(github.ref, 'refs/tags/v')
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS release binaries
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Package release archives and checksums
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          rm -rf dist
+          mkdir -p dist
+
+          package() {
+            local target="$1"
+            local arch="$2"
+            local pkg="rex-resources-${VERSION}-macos-${arch}"
+            mkdir -p "dist/${pkg}"
+            cp "target/${target}/release/rex-resources" "dist/${pkg}/"
+            cp plugin/rex-resources.lua README.md LICENSE "dist/${pkg}/"
+            tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
+            rm -rf "dist/${pkg}"
+          }
+
+          package aarch64-apple-darwin arm64
+          package x86_64-apple-darwin x86_64
+
+          (cd dist && shasum -a 256 *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: rex-resources-macos
-          path: dist/*.tar.gz
+          name: rex-resources-macos-release
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release upload "${VERSION}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${VERSION}" dist/*.tar.gz dist/SHA256SUMS.txt \
+              --title "rex-resources ${VERSION}" \
+              --generate-notes
+          fi

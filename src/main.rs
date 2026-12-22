@@ -5,7 +5,9 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
+use crossterm::event::{
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -15,7 +17,9 @@ use ratatui::Terminal;
 
 use rex_resources::app::{App, AppAction, RexState};
 use rex_resources::config::{load_and_parse_args, usage_text, Config, ParseOutcome};
-use rex_resources::process::ProcessSampler;
+use rex_resources::process::{
+    ProcessSampler, ProcessSamplerWorker, SamplerCommand, SystemSnapshot,
+};
 use rex_resources::resources::{aggregate, PidIdentityTracker};
 use rex_resources::rex::{
     fetch_snapshot, resolve_rex_bin, JumpRequest, RexCommand, RexEvent, RexSnapshot, RexWorker,
@@ -28,7 +32,12 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+        if let Err(err) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableFocusChange
+        ) {
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -49,6 +58,7 @@ fn restore_terminal() {
         stdout,
         LeaveAlternateScreen,
         DisableMouseCapture,
+        DisableFocusChange,
         crossterm::cursor::Show
     );
 }
@@ -114,6 +124,7 @@ fn run_snapshot(config: &Config) -> Result<(), String> {
         &system_snapshot,
         self_block_id.as_deref(),
         process::id(),
+        false,
         &mut tracker,
     );
 
@@ -121,6 +132,17 @@ fn run_snapshot(config: &Config) -> Result<(), String> {
         .map_err(|err| format!("failed to serialize snapshot: {err}"))?;
     println!("{json}");
     Ok(())
+}
+
+fn is_own_layer_minimized(snap: &RexSnapshot, self_block_id: Option<&str>) -> bool {
+    let Some(bid) = self_block_id else {
+        return false;
+    };
+    snap.sessions
+        .iter()
+        .flat_map(|s| s.blocks.iter())
+        .find(|b| b.block_id == bid)
+        .is_some_and(|b| b.layer_state.as_deref() == Some("minimized"))
 }
 
 fn run_tui(config: Config) -> io::Result<()> {
@@ -138,43 +160,58 @@ fn run_tui(config: Config) -> io::Result<()> {
     let self_pid = process::id();
 
     let mut app = App::new(&config);
-    let mut sampler = ProcessSampler::new();
-    sampler.warmup();
+    let mut sampler_worker = ProcessSamplerWorker::spawn(refresh_interval);
 
     let mut tracker = PidIdentityTracker::new();
     let mut latest_rex: Option<RexSnapshot> = None;
+    let mut latest_sys: Option<SystemSnapshot> = None;
+    let mut topology_stale = false;
+    let mut own_minimized = false;
 
     // Seed host metadata immediately before first Rex/OS cycle arrives.
-    app.snapshot.host_name = sampler.host_name().to_string();
-    app.snapshot.logical_cores = sampler.logical_cores();
+    app.snapshot.host_name = sampler_worker.host_name().to_string();
+    app.snapshot.logical_cores = sampler_worker.logical_cores();
 
-    let mut worker = RexWorker::spawn(config.rex_bin.clone(), topology_interval);
-    let mut next_sample = Instant::now() + Duration::from_millis(250).min(refresh_interval);
+    let mut worker = RexWorker::spawn(
+        config.rex_bin.clone(),
+        topology_interval,
+        self_block_id.clone(),
+    );
 
     while !app.should_quit {
         let now = Instant::now();
         app.expire_notice(now);
 
+        let mut should_aggregate = false;
+
         while let Some(evt) = worker.try_recv() {
             match evt {
                 RexEvent::Topology(Ok(snap)) => {
+                    let was_minimized = own_minimized;
+                    own_minimized = is_own_layer_minimized(&snap, self_block_id.as_deref());
+                    topology_stale = false;
                     latest_rex = Some(snap);
                     app.set_rex_state(RexState::Connected);
+                    sampler_worker.send(SamplerCommand::SetSuspended(app.paused || own_minimized));
                     if !app.paused {
-                        let sys = sampler.sample();
-                        let monitor = aggregate(
-                            latest_rex.as_ref(),
-                            &sys,
-                            self_block_id.as_deref(),
-                            self_pid,
-                            &mut tracker,
-                        );
-                        app.apply_snapshot(monitor);
-                        next_sample = Instant::now() + refresh_interval;
+                        if !own_minimized {
+                            if latest_sys.is_some() {
+                                should_aggregate = true;
+                            } else {
+                                sampler_worker.send(SamplerCommand::SampleNow);
+                            }
+                        } else if !was_minimized && latest_sys.is_some() {
+                            // Apply once on transition to minimized so state reflects hidden pane.
+                            should_aggregate = true;
+                        }
                     }
                 }
                 RexEvent::Topology(Err(err)) => {
+                    topology_stale = true;
                     app.set_rex_state(RexState::Error(err));
+                    if !app.paused && !own_minimized && latest_sys.is_some() {
+                        should_aggregate = true;
+                    }
                 }
                 RexEvent::JumpDone(Ok(outcome)) => {
                     if !outcome.ok {
@@ -194,17 +231,25 @@ fn run_tui(config: Config) -> io::Result<()> {
             }
         }
 
-        if !app.paused && Instant::now() >= next_sample {
-            let sys = sampler.sample();
-            let monitor = aggregate(
-                latest_rex.as_ref(),
-                &sys,
-                self_block_id.as_deref(),
-                self_pid,
-                &mut tracker,
-            );
-            app.apply_snapshot(monitor);
-            next_sample = Instant::now() + refresh_interval;
+        if let Some(sys) = sampler_worker.try_recv_latest() {
+            latest_sys = Some(sys);
+            if !app.paused && !own_minimized {
+                should_aggregate = true;
+            }
+        }
+
+        if should_aggregate {
+            if let Some(sys) = latest_sys.as_ref() {
+                let monitor = aggregate(
+                    latest_rex.as_ref(),
+                    sys,
+                    self_block_id.as_deref(),
+                    self_pid,
+                    topology_stale,
+                    &mut tracker,
+                );
+                app.apply_snapshot(monitor);
+            }
         }
 
         if app.dirty {
@@ -212,12 +257,10 @@ fn run_tui(config: Config) -> io::Result<()> {
             app.dirty = false;
         }
 
-        let wait = if app.paused {
-            Duration::from_millis(50)
+        let wait = if app.paused || own_minimized {
+            Duration::from_millis(250)
         } else {
-            next_sample
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(50))
+            Duration::from_millis(50)
         };
 
         if event::poll(wait)? {
@@ -226,9 +269,10 @@ fn run_tui(config: Config) -> io::Result<()> {
                     AppAction::Quit => break,
                     AppAction::SetPaused(paused) => {
                         worker.send(RexCommand::SetPaused(paused));
-                        if !paused {
+                        sampler_worker.send(SamplerCommand::SetSuspended(paused || own_minimized));
+                        if !paused && !own_minimized {
                             worker.send(RexCommand::RefreshNow);
-                            next_sample = Instant::now();
+                            sampler_worker.send(SamplerCommand::SampleNow);
                         }
                     }
                     AppAction::Jump(target) => {
@@ -245,12 +289,24 @@ fn run_tui(config: Config) -> io::Result<()> {
                             own_layer_kind: own.and_then(|o| o.layer_kind.clone()),
                             own_owner_client_id: own.and_then(|o| o.owner.clone()),
                             preferred_client_id: preferred_client_id.clone(),
+                            ranked_client_ids: Vec::new(),
                         })));
                     }
                     AppAction::None => {}
                 },
                 Event::Mouse(mouse) => {
                     let _ = app.handle_mouse(mouse);
+                }
+                Event::FocusGained => {
+                    if !app.paused {
+                        let was_minimized = own_minimized;
+                        own_minimized = false;
+                        sampler_worker.send(SamplerCommand::SetSuspended(false));
+                        sampler_worker.send(SamplerCommand::SampleNow);
+                        if was_minimized {
+                            worker.send(RexCommand::RefreshNow);
+                        }
+                    }
                 }
                 Event::Resize(_, _) => {
                     app.dirty = true;
@@ -261,5 +317,6 @@ fn run_tui(config: Config) -> io::Result<()> {
     }
 
     worker.stop();
+    sampler_worker.stop();
     Ok(())
 }
