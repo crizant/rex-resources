@@ -134,6 +134,7 @@ fn run_tui(config: Config) -> io::Result<()> {
     let refresh_interval = Duration::from_millis(config.refresh_interval_ms);
     let topology_interval = Duration::from_millis(config.topology_interval_ms);
     let self_block_id = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
+    let preferred_client_id = std::env::var("REX_CLIENT").ok().filter(|s| !s.is_empty());
     let self_pid = process::id();
 
     let mut app = App::new(&config);
@@ -180,7 +181,9 @@ fn run_tui(config: Config) -> io::Result<()> {
                         let msg = outcome.error.unwrap_or_else(|| "jump failed".to_string());
                         app.set_notice(format!("Jump failed: {msg}"));
                     } else if let Some(note) = outcome.switch_note {
-                        app.set_notice(format!("Focused block (window switch note: {note})"));
+                        app.set_notice(format!("Focused target (GUI switch note: {note})"));
+                    } else if outcome.cross_session {
+                        app.set_notice("Switched to session/pane");
                     } else {
                         app.set_notice("Focused pane");
                     }
@@ -230,16 +233,19 @@ fn run_tui(config: Config) -> io::Result<()> {
                     }
                     AppAction::Jump(target) => {
                         let own = app.snapshot.own_pane.as_ref();
-                        worker.send(RexCommand::Jump(JumpRequest {
+                        worker.send(RexCommand::Jump(Box::new(JumpRequest {
                             target_session_id: target.session_id,
                             target_window_id: target.window_id,
                             target_block_id: target.block_id,
+                            target_owner_client_id: target.owner_client_id,
                             own_session_id: own.map(|o| o.session_id.clone()),
                             own_window_id: own.and_then(|o| o.window_id.clone()),
                             own_block_id: own.map(|o| o.block_id.clone()),
                             own_layer_id: own.and_then(|o| o.layer_id.clone()),
                             own_layer_kind: own.and_then(|o| o.layer_kind.clone()),
-                        }));
+                            own_owner_client_id: own.and_then(|o| o.owner.clone()),
+                            preferred_client_id: preferred_client_id.clone(),
+                        })));
                     }
                     AppAction::None => {}
                 },

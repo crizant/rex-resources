@@ -13,6 +13,7 @@ pub const MIN_TOPOLOGY_MS: u64 = 500;
 pub enum ViewMode {
     #[default]
     Panes,
+    Tabs,
     Sessions,
 }
 
@@ -176,10 +177,11 @@ where
                 let raw = next_value(&mut iter, "--view")?;
                 cfg.default_view = match raw.as_str() {
                     "panes" => ViewMode::Panes,
+                    "tabs" => ViewMode::Tabs,
                     "sessions" => ViewMode::Sessions,
                     _ => {
                         return Err(format!(
-                            "invalid --view '{raw}' (expected panes or sessions)"
+                            "invalid --view '{raw}' (expected panes, tabs, or sessions)"
                         ))
                     }
                 };
@@ -222,10 +224,11 @@ where
                 let raw = &arg["--view=".len()..];
                 cfg.default_view = match raw {
                     "panes" => ViewMode::Panes,
+                    "tabs" => ViewMode::Tabs,
                     "sessions" => ViewMode::Sessions,
                     _ => {
                         return Err(format!(
-                            "invalid --view '{raw}' (expected panes or sessions)"
+                            "invalid --view '{raw}' (expected panes, tabs, or sessions)"
                         ))
                     }
                 };
@@ -268,7 +271,7 @@ OPTIONS:
     --refresh-ms <MS>     OS sampling interval in milliseconds (default: 1000, min: 250)
     --topology-ms <MS>    Rex topology refresh interval in ms (default: 3000, min: 500)
     --rex-bin <PATH>      Path to the rex CLI executable
-    --view <MODE>         Initial view: panes | sessions (default: panes)
+    --view <MODE>         Initial view: panes | tabs | sessions (default: panes)
     --sort <FIELD>        Initial sort: cpu | memory | name (default: cpu)
     --snapshot            Collect one snapshot, print JSON to stdout, and exit
     -h, --help            Print help information
@@ -343,9 +346,11 @@ mod tests {
 
     #[test]
     fn invalid_args_return_error() {
+        let outcome = parse_args_into(vec_args(&["--view", "tabs"]), Config::default()).unwrap();
+        assert!(matches!(outcome, ParseOutcome::Run(cfg) if cfg.default_view == ViewMode::Tabs));
         assert!(parse_args_into(vec_args(&["--bogus"]), Config::default()).is_err());
         assert!(parse_args_into(vec_args(&["--refresh-ms"]), Config::default()).is_err());
-        assert!(parse_args_into(vec_args(&["--view", "tabs"]), Config::default()).is_err());
+        assert!(parse_args_into(vec_args(&["--view", "bogus"]), Config::default()).is_err());
         assert!(parse_args_into(vec_args(&["--sort", "pid"]), Config::default()).is_err());
         assert!(parse_args_into(vec_args(&["--rex-bin="]), Config::default()).is_err());
     }

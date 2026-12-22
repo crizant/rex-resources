@@ -6,7 +6,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent
 use ratatui::layout::Rect;
 
 use crate::config::{Config, SortField, ViewMode};
-use crate::resources::{MonitorSnapshot, PaneMetrics, PaneStatus, ProcessNode, SessionMetrics};
+use crate::resources::{
+    MetricsStatus, MonitorSnapshot, PaneMetrics, PaneStatus, ProcessNode, SessionMetrics,
+    TabMetrics,
+};
 
 const NOTICE_TTL: Duration = Duration::from_secs(4);
 const MOUSE_SCROLL_STEP: usize = 3;
@@ -40,9 +43,17 @@ pub enum RexState {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneNesting {
+    TopLevel,
+    UnderTab,
+    UnderSession,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RowId {
     Session(String),
+    Tab(String),
     Pane(String),
     Process {
         block_id: String,
@@ -56,7 +67,20 @@ pub enum RowKind {
     Session {
         session_id: String,
         label: String,
+        tab_count: usize,
         pane_count: usize,
+        top_process: String,
+        partial: bool,
+        expanded: bool,
+        expandable: bool,
+    },
+    Tab {
+        tab_key: String,
+        session_label: String,
+        label: String,
+        pane_count: usize,
+        is_active: bool,
+        is_detached_group: bool,
         top_process: String,
         expanded: bool,
         expandable: bool,
@@ -64,11 +88,15 @@ pub enum RowKind {
     Pane {
         block_id: String,
         session_label: String,
+        tab_label: String,
         pane_label: String,
         foreground_process: String,
         status: PaneStatus,
+        is_detached: bool,
         is_focused: bool,
-        in_session_tree: bool,
+        metrics_status: MetricsStatus,
+        attribution_note: Option<String>,
+        nesting: PaneNesting,
         expanded: bool,
         expandable: bool,
     },
@@ -83,9 +111,10 @@ pub enum RowKind {
 #[derive(Debug, Clone)]
 pub struct VisibleRow {
     pub id: RowId,
-    pub cpu_percent: f32,
-    pub rss_bytes: u64,
+    pub cpu_percent: Option<f32>,
+    pub rss_bytes: Option<u64>,
     pub process_count: Option<usize>,
+    pub metrics_status: MetricsStatus,
     pub kind: RowKind,
 }
 
@@ -93,7 +122,8 @@ pub struct VisibleRow {
 pub struct JumpTarget {
     pub session_id: String,
     pub window_id: Option<String>,
-    pub block_id: String,
+    pub block_id: Option<String>,
+    pub owner_client_id: Option<String>,
     pub label: String,
 }
 
@@ -108,6 +138,7 @@ pub enum AppAction {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LayoutHits {
     pub tab_panes: Rect,
+    pub tab_tabs: Rect,
     pub tab_sessions: Rect,
     pub table_rows: Rect,
 }
@@ -129,6 +160,7 @@ pub struct App {
     pub scroll_offset: usize,
     pub viewport_height: usize,
     pub expanded_panes: HashSet<String>,
+    pub expanded_tabs: HashSet<String>,
     pub expanded_sessions: HashSet<String>,
     pub visible_rows: Vec<VisibleRow>,
     pub status_notice: Option<(String, Instant)>,
@@ -164,6 +196,7 @@ impl App {
             scroll_offset: 0,
             viewport_height: 16,
             expanded_panes: HashSet::new(),
+            expanded_tabs: HashSet::new(),
             expanded_sessions: HashSet::new(),
             visible_rows: Vec::new(),
             status_notice,
@@ -197,6 +230,7 @@ impl App {
     pub fn apply_snapshot(&mut self, snapshot: MonitorSnapshot) {
         let live_panes: HashSet<&str> =
             snapshot.panes.iter().map(|p| p.block_id.as_str()).collect();
+        let live_tabs: HashSet<&str> = snapshot.tabs.iter().map(|t| t.tab_key.as_str()).collect();
         let live_sessions: HashSet<&str> = snapshot
             .sessions
             .iter()
@@ -205,6 +239,8 @@ impl App {
 
         self.expanded_panes
             .retain(|id| live_panes.contains(id.as_str()));
+        self.expanded_tabs
+            .retain(|id| live_tabs.contains(id.as_str()));
         self.expanded_sessions
             .retain(|id| live_sessions.contains(id.as_str()));
 
@@ -237,27 +273,56 @@ impl App {
                 sort_panes(&mut panes, self.sort_field, self.sort_order);
 
                 for pane in panes {
-                    let expanded = self.expanded_panes.contains(&pane.block_id);
-                    let expandable = !pane.tree.is_empty();
+                    self.push_pane_with_tree(&mut rows, pane, PaneNesting::TopLevel, "");
+                }
+            }
+            ViewMode::Tabs => {
+                let mut tabs: Vec<&TabMetrics> = self
+                    .snapshot
+                    .tabs
+                    .iter()
+                    .filter(|t| needle.is_empty() || tab_matches(t, &needle))
+                    .collect();
+                sort_tabs(&mut tabs, self.sort_field, self.sort_order);
+
+                for tab in tabs {
+                    let expanded = self.expanded_tabs.contains(&tab.tab_key);
+                    let matching_panes: Vec<&PaneMetrics> = tab
+                        .panes
+                        .iter()
+                        .filter(|p| {
+                            needle.is_empty()
+                                || tab_header_matches(tab, &needle)
+                                || pane_matches(p, &needle)
+                        })
+                        .collect();
+                    let expandable = !matching_panes.is_empty();
+
                     rows.push(VisibleRow {
-                        id: RowId::Pane(pane.block_id.clone()),
-                        cpu_percent: pane.cpu_percent,
-                        rss_bytes: pane.rss_bytes,
-                        process_count: Some(pane.process_count),
-                        kind: RowKind::Pane {
-                            block_id: pane.block_id.clone(),
-                            session_label: pane.session_label.clone(),
-                            pane_label: pane.label.clone(),
-                            foreground_process: pane.foreground_process.clone(),
-                            status: pane.status,
-                            is_focused: pane.is_focused,
-                            in_session_tree: false,
+                        id: RowId::Tab(tab.tab_key.clone()),
+                        cpu_percent: tab.cpu_percent,
+                        rss_bytes: tab.rss_bytes,
+                        process_count: tab.process_count,
+                        metrics_status: tab.metrics_status,
+                        kind: RowKind::Tab {
+                            tab_key: tab.tab_key.clone(),
+                            session_label: tab.session_label.clone(),
+                            label: tab.label.clone(),
+                            pane_count: tab.pane_count,
+                            is_active: tab.is_active,
+                            is_detached_group: tab.is_detached_group,
+                            top_process: tab.top_process.clone(),
                             expanded,
                             expandable,
                         },
                     });
+
                     if expanded {
-                        append_process_rows(&mut rows, &pane.block_id, &pane.tree, "");
+                        let mut sorted_panes = matching_panes;
+                        sort_panes(&mut sorted_panes, self.sort_field, self.sort_order);
+                        for pane in sorted_panes {
+                            self.push_pane_with_tree(&mut rows, pane, PaneNesting::UnderTab, "  ");
+                        }
                     }
                 }
             }
@@ -287,12 +352,15 @@ impl App {
                         id: RowId::Session(session.session_id.clone()),
                         cpu_percent: session.cpu_percent,
                         rss_bytes: session.rss_bytes,
-                        process_count: Some(session.process_count),
+                        process_count: session.process_count,
+                        metrics_status: session.metrics_status,
                         kind: RowKind::Session {
                             session_id: session.session_id.clone(),
                             label: session.label.clone(),
+                            tab_count: session.tab_count,
                             pane_count: session.pane_count,
                             top_process: session.top_process.clone(),
+                            partial: session.partial,
                             expanded,
                             expandable,
                         },
@@ -302,28 +370,12 @@ impl App {
                         let mut sorted_panes = matching_panes;
                         sort_panes(&mut sorted_panes, self.sort_field, self.sort_order);
                         for pane in sorted_panes {
-                            let pane_expanded = self.expanded_panes.contains(&pane.block_id);
-                            let pane_expandable = !pane.tree.is_empty();
-                            rows.push(VisibleRow {
-                                id: RowId::Pane(pane.block_id.clone()),
-                                cpu_percent: pane.cpu_percent,
-                                rss_bytes: pane.rss_bytes,
-                                process_count: Some(pane.process_count),
-                                kind: RowKind::Pane {
-                                    block_id: pane.block_id.clone(),
-                                    session_label: pane.session_label.clone(),
-                                    pane_label: pane.label.clone(),
-                                    foreground_process: pane.foreground_process.clone(),
-                                    status: pane.status,
-                                    is_focused: pane.is_focused,
-                                    in_session_tree: true,
-                                    expanded: pane_expanded,
-                                    expandable: pane_expandable,
-                                },
-                            });
-                            if pane_expanded {
-                                append_process_rows(&mut rows, &pane.block_id, &pane.tree, "  ");
-                            }
+                            self.push_pane_with_tree(
+                                &mut rows,
+                                pane,
+                                PaneNesting::UnderSession,
+                                "  ",
+                            );
                         }
                     }
                 }
@@ -332,6 +384,42 @@ impl App {
 
         self.visible_rows = rows;
         self.restore_selection();
+    }
+
+    fn push_pane_with_tree(
+        &self,
+        rows: &mut Vec<VisibleRow>,
+        pane: &PaneMetrics,
+        nesting: PaneNesting,
+        tree_indent: &str,
+    ) {
+        let expanded = self.expanded_panes.contains(&pane.block_id);
+        let expandable = !pane.tree.is_empty();
+        rows.push(VisibleRow {
+            id: RowId::Pane(pane.block_id.clone()),
+            cpu_percent: pane.cpu_percent,
+            rss_bytes: pane.rss_bytes,
+            process_count: pane.process_count,
+            metrics_status: pane.metrics_status,
+            kind: RowKind::Pane {
+                block_id: pane.block_id.clone(),
+                session_label: pane.session_label.clone(),
+                tab_label: pane.tab_label.clone(),
+                pane_label: pane.label.clone(),
+                foreground_process: pane.foreground_process.clone(),
+                status: pane.status,
+                is_detached: pane.is_detached,
+                is_focused: pane.is_focused,
+                metrics_status: pane.metrics_status,
+                attribution_note: pane.attribution_note.clone(),
+                nesting,
+                expanded,
+                expandable,
+            },
+        });
+        if expanded {
+            append_process_rows(rows, &pane.block_id, &pane.tree, tree_indent);
+        }
     }
 
     fn restore_selection(&mut self) {
@@ -424,6 +512,18 @@ impl App {
         }
     }
 
+    fn cycle_view(&mut self, reverse: bool) {
+        let next = match (self.view, reverse) {
+            (ViewMode::Panes, false) => ViewMode::Tabs,
+            (ViewMode::Tabs, false) => ViewMode::Sessions,
+            (ViewMode::Sessions, false) => ViewMode::Panes,
+            (ViewMode::Panes, true) => ViewMode::Sessions,
+            (ViewMode::Tabs, true) => ViewMode::Panes,
+            (ViewMode::Sessions, true) => ViewMode::Tabs,
+        };
+        self.switch_view(next);
+    }
+
     fn toggle_expand(&mut self) {
         let Some(row) = self.visible_rows.get(self.selected_index) else {
             return;
@@ -432,6 +532,13 @@ impl App {
             RowId::Pane(block_id) => {
                 if !self.expanded_panes.remove(block_id) {
                     self.expanded_panes.insert(block_id.clone());
+                }
+                self.rebuild_rows();
+                self.dirty = true;
+            }
+            RowId::Tab(tab_key) => {
+                if !self.expanded_tabs.remove(tab_key) {
+                    self.expanded_tabs.insert(tab_key.clone());
                 }
                 self.rebuild_rows();
                 self.dirty = true;
@@ -454,26 +561,46 @@ impl App {
         match row.id.clone() {
             RowId::Pane(block_id) => {
                 let changed = if expand {
-                    self.expanded_panes.insert(block_id)
+                    self.expanded_panes.insert(block_id.clone())
                 } else {
                     self.expanded_panes.remove(&block_id)
                 };
                 if changed {
                     self.rebuild_rows();
                     self.dirty = true;
-                } else if !expand && self.view == ViewMode::Sessions {
-                    // Collapse from a pane in Sessions view jumps back to its parent session.
-                    if let Some(pane) = self
-                        .snapshot
-                        .panes
-                        .iter()
-                        .find(|p| matches!(&row.id, RowId::Pane(id) if id == &p.block_id))
-                    {
-                        let parent = RowId::Session(pane.session_id.clone());
-                        if let Some(idx) = self.visible_rows.iter().position(|r| r.id == parent) {
+                } else if !expand {
+                    let parent = match self.view {
+                        ViewMode::Tabs => self
+                            .snapshot
+                            .tabs
+                            .iter()
+                            .find(|t| t.panes.iter().any(|p| p.block_id == block_id))
+                            .map(|t| RowId::Tab(t.tab_key.clone())),
+                        ViewMode::Sessions => self
+                            .snapshot
+                            .panes
+                            .iter()
+                            .find(|p| p.block_id == block_id)
+                            .map(|p| RowId::Session(p.session_id.clone())),
+                        ViewMode::Panes => None,
+                    };
+                    if let Some(parent_id) = parent {
+                        if let Some(idx) = self.visible_rows.iter().position(|r| r.id == parent_id)
+                        {
                             self.select_index(idx);
                         }
                     }
+                }
+            }
+            RowId::Tab(tab_key) => {
+                let changed = if expand {
+                    self.expanded_tabs.insert(tab_key)
+                } else {
+                    self.expanded_tabs.remove(&tab_key)
+                };
+                if changed {
+                    self.rebuild_rows();
+                    self.dirty = true;
                 }
             }
             RowId::Session(session_id) => {
@@ -506,16 +633,50 @@ impl App {
                     .panes
                     .iter()
                     .find(|p| &p.block_id == block_id)?;
-                if pane.status == PaneStatus::Detached || pane.window_id.is_none() {
+                if pane.is_detached || pane.window_id.is_none() {
                     self.set_notice("Cannot jump: pane is detached");
                     return None;
                 }
                 Some(JumpTarget {
                     session_id: pane.session_id.clone(),
                     window_id: pane.window_id.clone(),
-                    block_id: pane.block_id.clone(),
-                    label: pane.label.clone(),
+                    block_id: Some(pane.block_id.clone()),
+                    owner_client_id: pane.owner.clone(),
+                    label: format!("{} / {}", pane.tab_label, pane.label),
                 })
+            }
+            RowId::Tab(tab_key) => {
+                let tab = self.snapshot.tabs.iter().find(|t| &t.tab_key == tab_key)?;
+                if tab.is_detached_group || tab.window_id.is_none() {
+                    self.set_notice("Cannot jump: detached blocks have no tab");
+                    return None;
+                }
+                let placed: Vec<&PaneMetrics> = tab
+                    .panes
+                    .iter()
+                    .filter(|p| !p.is_detached && p.window_id.is_some())
+                    .collect();
+                let target_pane = placed
+                    .iter()
+                    .copied()
+                    .find(|p| p.is_focused)
+                    .or_else(|| pick_busiest_pane(&placed));
+                match target_pane {
+                    Some(pane) => Some(JumpTarget {
+                        session_id: pane.session_id.clone(),
+                        window_id: pane.window_id.clone(),
+                        block_id: Some(pane.block_id.clone()),
+                        owner_client_id: pane.owner.clone(),
+                        label: format!("{} / {}", tab.label, pane.label),
+                    }),
+                    None => Some(JumpTarget {
+                        session_id: tab.session_id.clone(),
+                        window_id: tab.window_id.clone(),
+                        block_id: None,
+                        owner_client_id: None,
+                        label: format!("{} / {}", tab.session_label, tab.label),
+                    }),
+                }
             }
             RowId::Session(session_id) => {
                 let session = self
@@ -526,7 +687,7 @@ impl App {
                 let placed: Vec<&PaneMetrics> = session
                     .panes
                     .iter()
-                    .filter(|p| p.status != PaneStatus::Detached && p.window_id.is_some())
+                    .filter(|p| !p.is_detached && p.window_id.is_some())
                     .collect();
                 let target = placed
                     .iter()
@@ -538,18 +699,13 @@ impl App {
                             .copied()
                             .find(|p| p.window_id == session.active_window_id)
                     })
-                    .or_else(|| {
-                        placed.into_iter().max_by(|a, b| {
-                            a.cpu_percent
-                                .total_cmp(&b.cpu_percent)
-                                .then_with(|| a.rss_bytes.cmp(&b.rss_bytes))
-                        })
-                    });
+                    .or_else(|| pick_busiest_pane(&placed));
                 match target {
                     Some(pane) => Some(JumpTarget {
                         session_id: pane.session_id.clone(),
                         window_id: pane.window_id.clone(),
-                        block_id: pane.block_id.clone(),
+                        block_id: Some(pane.block_id.clone()),
+                        owner_client_id: pane.owner.clone(),
                         label: format!("{} / {}", session.label, pane.label),
                     }),
                     None => {
@@ -623,12 +779,12 @@ impl App {
                 }
                 AppAction::None
             }
-            KeyCode::Tab | KeyCode::BackTab => {
-                let next = match self.view {
-                    ViewMode::Panes => ViewMode::Sessions,
-                    ViewMode::Sessions => ViewMode::Panes,
-                };
-                self.switch_view(next);
+            KeyCode::Tab => {
+                self.cycle_view(false);
+                AppAction::None
+            }
+            KeyCode::BackTab => {
+                self.cycle_view(true);
                 AppAction::None
             }
             KeyCode::Enter => match self.resolve_jump() {
@@ -748,6 +904,8 @@ impl App {
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                 if rect_contains(self.hits.tab_panes, col, row) {
                     self.switch_view(ViewMode::Panes);
+                } else if rect_contains(self.hits.tab_tabs, col, row) {
+                    self.switch_view(ViewMode::Tabs);
                 } else if rect_contains(self.hits.tab_sessions, col, row) {
                     self.switch_view(ViewMode::Sessions);
                 } else if rect_contains(self.hits.table_rows, col, row) {
@@ -763,6 +921,21 @@ impl App {
     }
 }
 
+fn pick_busiest_pane<'a>(panes: &[&'a PaneMetrics]) -> Option<&'a PaneMetrics> {
+    panes.iter().copied().max_by(|a, b| {
+        let a_avail = a.metrics_status != MetricsStatus::Unavailable;
+        let b_avail = b.metrics_status != MetricsStatus::Unavailable;
+        a_avail
+            .cmp(&b_avail)
+            .then_with(|| {
+                a.cpu_percent
+                    .unwrap_or(0.0)
+                    .total_cmp(&b.cpu_percent.unwrap_or(0.0))
+            })
+            .then_with(|| a.rss_bytes.unwrap_or(0).cmp(&b.rss_bytes.unwrap_or(0)))
+    })
+}
+
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
     rect.width > 0
         && rect.height > 0
@@ -772,14 +945,39 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
         && row < rect.y + rect.height
 }
 
+fn index_matches(window_index: Option<usize>, needle: &str) -> bool {
+    window_index.is_some_and(|idx| format!("tab {idx}") == needle || format!("#{idx}") == needle)
+}
+
 fn pane_matches(pane: &PaneMetrics, needle: &str) -> bool {
     pane.session_label.to_ascii_lowercase().contains(needle)
+        || pane.tab_label.to_ascii_lowercase().contains(needle)
+        || pane.window_label.to_ascii_lowercase().contains(needle)
+        || pane
+            .window_id
+            .as_deref()
+            .is_some_and(|id| id.to_ascii_lowercase().contains(needle))
+        || index_matches(pane.window_index, needle)
         || pane.label.to_ascii_lowercase().contains(needle)
         || pane
             .foreground_process
             .to_ascii_lowercase()
             .contains(needle)
         || pane.tree.iter().any(|n| tree_matches(n, needle))
+}
+
+fn tab_header_matches(tab: &TabMetrics, needle: &str) -> bool {
+    tab.session_label.to_ascii_lowercase().contains(needle)
+        || tab.label.to_ascii_lowercase().contains(needle)
+        || tab
+            .window_id
+            .as_deref()
+            .is_some_and(|id| id.to_ascii_lowercase().contains(needle))
+        || index_matches(tab.window_index, needle)
+}
+
+fn tab_matches(tab: &TabMetrics, needle: &str) -> bool {
+    tab_header_matches(tab, needle) || tab.panes.iter().any(|p| pane_matches(p, needle))
 }
 
 fn session_matches(session: &SessionMetrics, needle: &str) -> bool {
@@ -792,62 +990,77 @@ fn tree_matches(node: &ProcessNode, needle: &str) -> bool {
         || node.children.iter().any(|c| tree_matches(c, needle))
 }
 
+fn cmp_opt_f32(a: Option<f32>, b: Option<f32>, order: SortOrder) -> Ordering {
+    match (a, b) {
+        (Some(av), Some(bv)) => match order {
+            SortOrder::Asc => av.total_cmp(&bv),
+            SortOrder::Desc => bv.total_cmp(&av),
+        },
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn cmp_opt_u64(a: Option<u64>, b: Option<u64>, order: SortOrder) -> Ordering {
+    match (a, b) {
+        (Some(av), Some(bv)) => match order {
+            SortOrder::Asc => av.cmp(&bv),
+            SortOrder::Desc => bv.cmp(&av),
+        },
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn cmp_str(a: &str, b: &str, order: SortOrder) -> Ordering {
+    let ord = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+    match order {
+        SortOrder::Asc => ord,
+        SortOrder::Desc => ord.reverse(),
+    }
+}
+
 fn sort_panes(panes: &mut [&PaneMetrics], field: SortField, order: SortOrder) {
     panes.sort_by(|a, b| {
         let ord = match field {
-            SortField::Cpu => a
-                .cpu_percent
-                .total_cmp(&b.cpu_percent)
-                .then_with(|| a.rss_bytes.cmp(&b.rss_bytes)),
-            SortField::Memory => a
-                .rss_bytes
-                .cmp(&b.rss_bytes)
-                .then_with(|| a.cpu_percent.total_cmp(&b.cpu_percent)),
-            SortField::Name => a
-                .label
-                .to_ascii_lowercase()
-                .cmp(&b.label.to_ascii_lowercase())
-                .then_with(|| {
-                    a.session_label
-                        .to_ascii_lowercase()
-                        .cmp(&b.session_label.to_ascii_lowercase())
-                }),
+            SortField::Cpu => cmp_opt_f32(a.cpu_percent, b.cpu_percent, order)
+                .then_with(|| cmp_opt_u64(a.rss_bytes, b.rss_bytes, order)),
+            SortField::Memory => cmp_opt_u64(a.rss_bytes, b.rss_bytes, order)
+                .then_with(|| cmp_opt_f32(a.cpu_percent, b.cpu_percent, order)),
+            SortField::Name => cmp_str(&a.label, &b.label, order)
+                .then_with(|| cmp_str(&a.tab_label, &b.tab_label, order))
+                .then_with(|| cmp_str(&a.session_label, &b.session_label, order)),
         };
-        let ord = match order {
-            SortOrder::Asc => ord,
-            SortOrder::Desc => ord.reverse(),
+        ord.then_with(|| a.block_id.cmp(&b.block_id))
+    });
+}
+
+fn sort_tabs(tabs: &mut [&TabMetrics], field: SortField, order: SortOrder) {
+    tabs.sort_by(|a, b| {
+        let ord = match field {
+            SortField::Cpu => cmp_opt_f32(a.cpu_percent, b.cpu_percent, order)
+                .then_with(|| cmp_opt_u64(a.rss_bytes, b.rss_bytes, order)),
+            SortField::Memory => cmp_opt_u64(a.rss_bytes, b.rss_bytes, order)
+                .then_with(|| cmp_opt_f32(a.cpu_percent, b.cpu_percent, order)),
+            SortField::Name => cmp_str(&a.label, &b.label, order)
+                .then_with(|| cmp_str(&a.session_label, &b.session_label, order)),
         };
-        match ord {
-            Ordering::Equal => a.block_id.cmp(&b.block_id),
-            other => other,
-        }
+        ord.then_with(|| a.tab_key.cmp(&b.tab_key))
     });
 }
 
 fn sort_sessions(sessions: &mut [&SessionMetrics], field: SortField, order: SortOrder) {
     sessions.sort_by(|a, b| {
         let ord = match field {
-            SortField::Cpu => a
-                .cpu_percent
-                .total_cmp(&b.cpu_percent)
-                .then_with(|| a.rss_bytes.cmp(&b.rss_bytes)),
-            SortField::Memory => a
-                .rss_bytes
-                .cmp(&b.rss_bytes)
-                .then_with(|| a.cpu_percent.total_cmp(&b.cpu_percent)),
-            SortField::Name => a
-                .label
-                .to_ascii_lowercase()
-                .cmp(&b.label.to_ascii_lowercase()),
+            SortField::Cpu => cmp_opt_f32(a.cpu_percent, b.cpu_percent, order)
+                .then_with(|| cmp_opt_u64(a.rss_bytes, b.rss_bytes, order)),
+            SortField::Memory => cmp_opt_u64(a.rss_bytes, b.rss_bytes, order)
+                .then_with(|| cmp_opt_f32(a.cpu_percent, b.cpu_percent, order)),
+            SortField::Name => cmp_str(&a.label, &b.label, order),
         };
-        let ord = match order {
-            SortOrder::Asc => ord,
-            SortOrder::Desc => ord.reverse(),
-        };
-        match ord {
-            Ordering::Equal => a.session_id.cmp(&b.session_id),
-            other => other,
-        }
+        ord.then_with(|| a.session_id.cmp(&b.session_id))
     });
 }
 
@@ -868,9 +1081,10 @@ fn append_process_rows(
                 pid: node.pid,
                 start_time: node.start_time,
             },
-            cpu_percent: node.cpu_percent,
-            rss_bytes: node.rss_bytes,
+            cpu_percent: Some(node.cpu_percent),
+            rss_bytes: Some(node.rss_bytes),
             process_count: None,
+            metrics_status: MetricsStatus::Verified,
             kind: RowKind::Process {
                 pid: node.pid,
                 name: node.name.clone(),
@@ -909,15 +1123,20 @@ mod tests {
             session_label: "alpha".to_string(),
             window_id: Some("window:1".to_string()),
             window_label: "main".to_string(),
+            tab_label: "main".to_string(),
             window_index: Some(1),
             layer_kind: Some("tiled".to_string()),
+            owner: Some("client:mac".to_string()),
             label: "server".to_string(),
             foreground_process: "cargo".to_string(),
             status: PaneStatus::Running,
+            is_detached: false,
             is_focused: true,
-            cpu_percent: a_cpu,
-            rss_bytes: 200_000,
-            process_count: 2,
+            metrics_status: MetricsStatus::Verified,
+            attribution_note: None,
+            cpu_percent: Some(a_cpu),
+            rss_bytes: Some(200_000),
+            process_count: Some(2),
             root_pid: Some(10),
             tree: vec![ProcessNode {
                 pid: 10,
@@ -937,21 +1156,49 @@ mod tests {
                 }],
             }],
         };
+        let pane_c = PaneMetrics {
+            block_id: "block:c".to_string(),
+            session_id: "session:1".to_string(),
+            session_label: "alpha".to_string(),
+            window_id: Some("window:1b".to_string()),
+            window_label: "".to_string(),
+            tab_label: "Tab 2 (…ow:1b)".to_string(),
+            window_index: Some(2),
+            layer_kind: Some("tiled".to_string()),
+            owner: Some("client:mac".to_string()),
+            label: "tests".to_string(),
+            foreground_process: "pytest".to_string(),
+            status: PaneStatus::Running,
+            is_detached: false,
+            is_focused: false,
+            metrics_status: MetricsStatus::Verified,
+            attribution_note: None,
+            cpu_percent: Some(5.0),
+            rss_bytes: Some(100_000),
+            process_count: Some(1),
+            root_pid: Some(30),
+            tree: Vec::new(),
+        };
         let pane_b = PaneMetrics {
             block_id: "block:b".to_string(),
             session_id: "session:2".to_string(),
             session_label: "beta".to_string(),
             window_id: Some("window:2".to_string()),
             window_label: "logs".to_string(),
+            tab_label: "logs".to_string(),
             window_index: Some(1),
             layer_kind: Some("tiled".to_string()),
+            owner: Some("client:mac".to_string()),
             label: "agent".to_string(),
             foreground_process: "node".to_string(),
             status: PaneStatus::Running,
+            is_detached: false,
             is_focused: false,
-            cpu_percent: b_cpu,
-            rss_bytes: 500_000,
-            process_count: 1,
+            metrics_status: MetricsStatus::Verified,
+            attribution_note: None,
+            cpu_percent: Some(b_cpu),
+            rss_bytes: Some(500_000),
+            process_count: Some(1),
             root_pid: Some(20),
             tree: vec![ProcessNode {
                 pid: 20,
@@ -971,37 +1218,106 @@ mod tests {
             system_total_memory_bytes: 32_000_000,
             rex_totals: RexTotals {
                 session_count: 2,
-                pane_count: 2,
-                process_count: 3,
-                cpu_percent: a_cpu + b_cpu,
-                rss_bytes: 700_000,
+                tab_count: 3,
+                pane_count: 3,
+                unavailable_pane_count: 0,
+                process_count: Some(4),
+                cpu_percent: Some(a_cpu + b_cpu + 5.0),
+                rss_bytes: Some(800_000),
+                metrics_status: MetricsStatus::Verified,
             },
             sessions: vec![
                 SessionMetrics {
                     session_id: "session:1".to_string(),
                     label: "alpha".to_string(),
                     active_window_id: Some("window:1".to_string()),
-                    pane_count: 1,
-                    process_count: 2,
-                    cpu_percent: a_cpu,
-                    rss_bytes: 200_000,
+                    partial: false,
+                    tab_count: 2,
+                    pane_count: 2,
+                    unavailable_pane_count: 0,
+                    process_count: Some(3),
+                    cpu_percent: Some(a_cpu + 5.0),
+                    rss_bytes: Some(300_000),
+                    metrics_status: MetricsStatus::Verified,
                     top_process: "cargo".to_string(),
-                    panes: vec![pane_a.clone()],
+                    panes: vec![pane_a.clone(), pane_c.clone()],
                 },
                 SessionMetrics {
                     session_id: "session:2".to_string(),
                     label: "beta".to_string(),
                     active_window_id: Some("window:2".to_string()),
+                    partial: false,
+                    tab_count: 1,
                     pane_count: 1,
-                    process_count: 1,
-                    cpu_percent: b_cpu,
-                    rss_bytes: 500_000,
+                    unavailable_pane_count: 0,
+                    process_count: Some(1),
+                    cpu_percent: Some(b_cpu),
+                    rss_bytes: Some(500_000),
+                    metrics_status: MetricsStatus::Verified,
                     top_process: "node".to_string(),
                     panes: vec![pane_b.clone()],
                 },
             ],
-            panes: vec![pane_a, pane_b],
+            tabs: vec![
+                TabMetrics {
+                    tab_key: "window:1".to_string(),
+                    session_id: "session:1".to_string(),
+                    session_label: "alpha".to_string(),
+                    window_id: Some("window:1".to_string()),
+                    window_index: Some(1),
+                    label: "main".to_string(),
+                    is_active: true,
+                    is_detached_group: false,
+                    pane_count: 1,
+                    unavailable_pane_count: 0,
+                    process_count: Some(2),
+                    cpu_percent: Some(a_cpu),
+                    rss_bytes: Some(200_000),
+                    metrics_status: MetricsStatus::Verified,
+                    top_process: "cargo".to_string(),
+                    panes: vec![pane_a.clone()],
+                },
+                TabMetrics {
+                    tab_key: "window:1b".to_string(),
+                    session_id: "session:1".to_string(),
+                    session_label: "alpha".to_string(),
+                    window_id: Some("window:1b".to_string()),
+                    window_index: Some(2),
+                    label: "Tab 2 (…ow:1b)".to_string(),
+                    is_active: false,
+                    is_detached_group: false,
+                    pane_count: 1,
+                    unavailable_pane_count: 0,
+                    process_count: Some(1),
+                    cpu_percent: Some(5.0),
+                    rss_bytes: Some(100_000),
+                    metrics_status: MetricsStatus::Verified,
+                    top_process: "pytest".to_string(),
+                    panes: vec![pane_c.clone()],
+                },
+                TabMetrics {
+                    tab_key: "window:2".to_string(),
+                    session_id: "session:2".to_string(),
+                    session_label: "beta".to_string(),
+                    window_id: Some("window:2".to_string()),
+                    window_index: Some(1),
+                    label: "logs".to_string(),
+                    is_active: true,
+                    is_detached_group: false,
+                    pane_count: 1,
+                    unavailable_pane_count: 0,
+                    process_count: Some(1),
+                    cpu_percent: Some(b_cpu),
+                    rss_bytes: Some(500_000),
+                    metrics_status: MetricsStatus::Verified,
+                    top_process: "node".to_string(),
+                    panes: vec![pane_b.clone()],
+                },
+            ],
+            panes: vec![pane_a, pane_c, pane_b],
             own_pane: None,
+            warnings: Vec::new(),
+            partial_discovery: false,
         }
     }
 
@@ -1032,7 +1348,7 @@ mod tests {
 
         // Reverse -> block:a first.
         app.handle_key(key(KeyCode::Char('r')));
-        assert_eq!(app.visible_rows[0].id, RowId::Pane("block:a".to_string()));
+        assert_eq!(app.visible_rows[0].id, RowId::Pane("block:c".to_string()));
 
         // Name asc -> "agent" (block:b) before "server" (block:a).
         app.handle_key(key(KeyCode::Char('n')));
@@ -1040,29 +1356,33 @@ mod tests {
     }
 
     #[test]
-    fn filtering_isolates_typing_and_esc_clears() {
+    fn filtering_matches_tab_label_index_and_id_and_esc_clears() {
         let mut app = App::new(&Config::default());
         app.apply_snapshot(sample_snapshot(false));
 
         app.handle_key(key(KeyCode::Char('/')));
         assert!(app.filter_editing);
-        // 'q' while filtering must append to filter, not quit.
-        assert_eq!(app.handle_key(key(KeyCode::Char('n'))), AppAction::None);
-        app.handle_key(key(KeyCode::Char('o')));
-        app.handle_key(key(KeyCode::Char('d')));
-        app.handle_key(key(KeyCode::Char('e')));
+        for ch in "tab 2".chars() {
+            assert_eq!(app.handle_key(key(KeyCode::Char(ch))), AppAction::None);
+        }
         assert_eq!(app.visible_rows.len(), 1);
-        assert_eq!(app.visible_rows[0].id, RowId::Pane("block:b".to_string()));
+        assert_eq!(app.visible_rows[0].id, RowId::Pane("block:c".to_string()));
 
-        // Enter keeps filter active and exits editing mode.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.filter.is_empty());
+        assert_eq!(app.visible_rows.len(), 3);
+
+        // Filter by window ID in Tabs view.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.view, ViewMode::Tabs);
+        app.handle_key(key(KeyCode::Char('/')));
+        for ch in "window:1b".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
         app.handle_key(key(KeyCode::Enter));
         assert!(!app.filter_editing);
         assert_eq!(app.visible_rows.len(), 1);
-
-        // Esc in normal mode clears active filter.
-        app.handle_key(key(KeyCode::Esc));
-        assert!(app.filter.is_empty());
-        assert_eq!(app.visible_rows.len(), 2);
+        assert_eq!(app.visible_rows[0].id, RowId::Tab("window:1b".to_string()));
     }
 
     #[test]
@@ -1071,7 +1391,7 @@ mod tests {
         app.apply_snapshot(sample_snapshot(false));
 
         app.handle_key(key(KeyCode::Char(' ')));
-        assert_eq!(app.visible_rows.len(), 4); // pane a + zsh + cargo + pane b
+        assert_eq!(app.visible_rows.len(), 5); // pane a + zsh + cargo + pane b + pane c
 
         // Navigate onto child cargo process (index 2).
         app.handle_key(key(KeyCode::Down));
@@ -1093,11 +1413,48 @@ mod tests {
     }
 
     #[test]
-    fn tab_switches_view_pause_help_and_mouse_work() {
+    fn tabs_view_expands_into_panes_trees_and_jumps_cross_tab() {
+        let mut app = App::new(&Config::default());
+        app.apply_snapshot(sample_snapshot(false));
+
+        // Panes -> Tabs -> Sessions -> Panes
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.view, ViewMode::Tabs);
+        assert_eq!(app.visible_rows.len(), 3);
+
+        // Expand window:1 (sorted first by CPU 80%)
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.visible_rows.len(), 4);
+        assert_eq!(app.visible_rows[1].id, RowId::Pane("block:a".to_string()));
+
+        // Select pane a and expand its process tree under the tab.
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.visible_rows.len(), 6);
+
+        // Jump to inactive tab window:1b (block:c) returns window_id + block_id + owner.
+        app.handle_key(key(KeyCode::Char('G')));
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            action,
+            AppAction::Jump(JumpTarget {
+                session_id: "session:1".to_string(),
+                window_id: Some("window:1b".to_string()),
+                block_id: Some("block:c".to_string()),
+                owner_client_id: Some("client:mac".to_string()),
+                label: "Tab 2 (…ow:1b) / tests".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn tab_cycles_pause_help_and_mouse_work() {
         let mut app = App::new(&Config::default());
         app.apply_snapshot(sample_snapshot(false));
         app.hits.table_rows = Rect::new(0, 5, 80, 10);
 
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.view, ViewMode::Tabs);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.view, ViewMode::Sessions);
         assert_eq!(app.visible_rows.len(), 2);
@@ -1111,7 +1468,7 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert!(!app.show_help);
 
-        // Click second row via mouse.
+        // Click second row via mouse (beta session).
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 10,
@@ -1122,7 +1479,7 @@ mod tests {
 
         // Jump returns session target.
         let action = app.handle_key(key(KeyCode::Enter));
-        assert!(matches!(action, AppAction::Jump(t) if t.block_id == "block:b"));
+        assert!(matches!(action, AppAction::Jump(t) if t.block_id.as_deref() == Some("block:b")));
         assert_eq!(app.handle_key(ctrl_key('c')), AppAction::Quit);
     }
 }

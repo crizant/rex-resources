@@ -10,13 +10,13 @@ Instead of showing a generic system-wide process list, `rex-resources` maps OS p
 
 ```text
 rex-resources · macbook-pro  CPU ██░░░░ 28.4% (10c)  Mem ███░░░ 16.0G/32.0G
-Panes  Sessions  │  Rex: 2s · 4p · 9 proc · CPU 148% · RSS 1.4 GiB
-  SESSION       PANE                   PROCESS              CPU       RSS  PROCS
-❯ alpha         ▾ ● api-server         cargo test    ██████ 143%  ████░░ 1.2 GiB      3
-                  ├─ zsh (14210)                           0.1%        6.2 MiB      —
-                  └─ cargo* (14305)                         143%        1.2 GiB      —
-  alpha         ▸ logs                 tail -f dev   ░░░░░░ 0.2%  ░░░░░░  18 MiB      2
-  beta          ▸ web                  node vite     █░░░░░ 4.8%  █░░░░░ 210 MiB      4
+Panes  Tabs  Sessions  │  Rex: 2s · 3t · 4p · 9 proc · CPU 148% · RSS 1.4 GiB
+  SESSION       TAB             PANE                   PROCESS              CPU       RSS  PROCS
+❯ alpha         editor          ▾ ● api-server         cargo test    ██████ 143%  ████░░ 1.2 GiB      3
+                                  ├─ zsh (14210)                           0.1%        6.2 MiB      —
+                                  └─ cargo* (14305)                         143%        1.2 GiB      —
+  alpha         Tab 2 (…b222)   ▸ logs                 tail -f dev   ░░░░░░ 0.2%  ░░░░░░  18 MiB      2
+  beta          web             ▸ app                  node vite     █░░░░░ 4.8%  █░░░░░ 210 MiB      4
 j/k nav · Enter jump · Space tree · Tab view · c/m/n/r sort · / filter · p pause · ? help · q quit  1s · live
 ```
 
@@ -25,7 +25,8 @@ j/k nav · Enter jump · Space tree · Tab view · c/m/n/r sort · / filter · p
 - **Rex-aware attribution:** Discovers local Rex sessions, windows, tiled/floating layers, and detached terminal blocks via the official `rex` CLI and Lua control API (`session.attach_all`, `session.view`, `session.list_blocks`, `com.superlogical.terminal.process`).
 - **Accurate process trees:** Builds parent-child trees using `sysinfo`, prevents double counting across overlapping subtrees (deepest/most-specific pane root wins), and guards against PID reuse using both `(pid, start_time)` tracking and executable name validation.
 - **Self-exclusion:** Automatically excludes its own Rex pane (`REX_BLOCK`) and its own PID subtree (including short-lived `rex` helper calls).
-- **Two views + expandable trees:** Switch between **Panes** and **Sessions** with `Tab`, and expand any session into panes or any pane into its hierarchical process tree with `Space`.
+- **Three views + expandable trees:** Switch between **Panes** (with visible **Tab** column), **Tabs** (aggregated by window), and **Sessions** with `Tab`, and expand any session or tab into panes and hierarchical process trees with `Space`.
+- **Honest discovery & attribution states:** Preserves partial Rex API errors in the status bar (`partial (N)`), merges the union of `session.list_blocks` and `session.view`, and displays `n/a` (never `0.0%` / `0 B`) when process attribution is unavailable or a reused PID is rejected.
 - **Responsive, theme-safe TUI:** Adapts cleanly across wide, medium (14" laptop floating panes), and narrow splits. Uses terminal default background and semantic ANSI colors for readability in both light and dark themes.
 - **Zero-daemon Lua plugin:** Adds **Resources: Open Monitor** to the Rex command palette, opens in a floating terminal layer, reuses an existing monitor instead of creating duplicates, and requires no background daemon.
 - **Stable UX:** Selection, expansion state, and scroll offset follow stable IDs (`session_id`, `block_id`, `(block_id, pid, start_time)`) rather than row indices.
@@ -96,9 +97,9 @@ Open the Rex command palette and run **Resources: Open Monitor** (or press your 
 | Key | Action |
 | --- | --- |
 | `Up` / `Down` or `j` / `k` | Navigate rows (`Home`/`g`, `End`/`G`, `PgUp`/`PgDn` supported) |
-| `Tab` | Switch between **Panes** and **Sessions** views |
-| `Enter` | Jump to the selected Rex pane (minimizes floating monitor if in same window) |
-| `Space` (`h` / `l` or `Left` / `Right`) | Expand or collapse process tree / session |
+| `Tab` / `Shift+Tab` | Switch between **Panes**, **Tabs**, and **Sessions** views |
+| `Enter` | Jump to the selected Rex pane or tab (minimizes floating monitor if in same window) |
+| `Space` (`h` / `l` or `Left` / `Right`) | Expand or collapse process tree / tab / session |
 | `c` | Sort by CPU usage |
 | `m` | Sort by RSS memory |
 | `n` | Sort by name |
@@ -118,7 +119,7 @@ Open the Rex command palette and run **Resources: Open Monitor** (or press your 
 --refresh-ms <MS>     OS sampling interval in milliseconds (default: 1000, min: 250)
 --topology-ms <MS>    Rex topology refresh interval in ms (default: 3000, min: 500)
 --rex-bin <PATH>      Path to the rex CLI executable
---view <MODE>         Initial view: panes | sessions (default: panes)
+--view <MODE>         Initial view: panes | tabs | sessions (default: panes)
 --sort <FIELD>        Initial sort: cpu | memory | name (default: cpu)
 --snapshot            Collect one snapshot, print JSON to stdout, and exit
 -h, --help            Print help information

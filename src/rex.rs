@@ -17,8 +17,19 @@ const MACOS_APP_SUPPORT_REX: &str =
     "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex";
 
 const SNAPSHOT_LUA: &str = r#"
-local status = rex.call("server.status")
-local version = rex.call("server.version")
+local warnings_out = {}
+local function add_warning(msg)
+  warnings_out[#warnings_out + 1] = tostring(msg)
+end
+
+local status, status_err = rex.call("server.status")
+if not status then
+  add_warning("server.status failed: " .. tostring(status_err))
+end
+local version, version_err = rex.call("server.version")
+if not version then
+  add_warning("server.version failed: " .. tostring(version_err))
+end
 local host_id = (status and status.host_id) or ""
 local server_pid = status and status.pid or nil
 local rex_version = (version and version.rex_version) or ""
@@ -31,123 +42,158 @@ end
 local sessions_out = {}
 for _, s in ipairs(attached.sessions or {}) do
   local sid = s.session_id
-  local view = rex.call("session.view", { session_id = sid })
-  local listed = rex.call("session.list_blocks", { session_id = sid })
+  local session_partial = false
+  local view, view_err = rex.call("session.view", { session_id = sid })
+  if not view then
+    session_partial = true
+    add_warning("session.view failed for " .. tostring(sid) .. ": " .. tostring(view_err))
+  end
+  local listed, list_err = rex.call("session.list_blocks", { session_id = sid })
+  if not listed then
+    session_partial = true
+    add_warning("session.list_blocks failed for " .. tostring(sid) .. ": " .. tostring(list_err))
+  end
 
-  if view or listed then
-    local windows_out = {}
-    local placed_by_id = {}
-    local view_blocks = {}
-    local active_window_id = view and view.active_window_id or nil
+  local windows_out = {}
+  local placed_by_id = {}
+  local view_blocks = {}
+  local active_window_id = view and view.active_window_id or nil
 
-    for wi, w in ipairs((view and view.windows) or {}) do
-      local wid = w.window_id or ""
-      local wlabel = w.label or ""
-      local focused = w.focused_block_id
-      local is_active = (active_window_id ~= nil and active_window_id == wid)
-      windows_out[#windows_out + 1] = {
-        window_id = wid,
-        label = wlabel,
-        index = wi,
-        focused_block_id = focused,
-        is_active = is_active,
-      }
-      for _, layer in ipairs(w.layers or {}) do
-        local lid = layer.layer_id
-        local lkind = layer.kind
-        local lstate = layer.state
-        for _, b in ipairs(layer.blocks or {}) do
-          local bid = b.block_id
-          if bid then
-            placed_by_id[bid] = {
-              window_id = wid,
-              window_label = wlabel,
-              window_index = wi,
-              layer_id = lid,
-              layer_kind = lkind,
-              layer_state = lstate,
-              is_focused = (focused ~= nil and focused == bid),
-              is_active_window = is_active,
-            }
-            view_blocks[#view_blocks + 1] = {
-              block_id = bid,
-              label = b.label or "",
-              creator_name = b.creator_name or "",
-              flavor = b.flavor or "",
-              host_id = b.host_id or "",
-              placement = "placed",
-              window_id = wid,
-            }
-          end
+  for wi, w in ipairs((view and view.windows) or {}) do
+    local wid = w.window_id or ""
+    local wlabel = w.label or ""
+    local focused = w.focused_block_id
+    local is_active = (active_window_id ~= nil and active_window_id == wid)
+    windows_out[#windows_out + 1] = {
+      window_id = wid,
+      label = wlabel,
+      index = wi,
+      focused_block_id = focused,
+      is_active = is_active,
+    }
+    for _, layer in ipairs(w.layers or {}) do
+      local lid = layer.layer_id
+      local lkind = layer.kind
+      local lstate = layer.state
+      for _, b in ipairs(layer.blocks or {}) do
+        local bid = b.block_id
+        if bid then
+          placed_by_id[bid] = {
+            window_id = wid,
+            window_label = wlabel,
+            window_index = wi,
+            layer_id = lid,
+            layer_kind = lkind,
+            layer_state = lstate,
+            owner = b.owner,
+            is_focused = (focused ~= nil and focused == bid),
+            is_active_window = is_active,
+          }
+          view_blocks[#view_blocks + 1] = {
+            block_id = bid,
+            label = b.label or "",
+            creator_name = b.creator_name or "",
+            flavor = b.flavor or "",
+            host_id = b.host_id or "",
+            owner = b.owner,
+            placement = "placed",
+            window_id = wid,
+          }
         end
       end
     end
+  end
 
-    local source_blocks = (listed and listed.blocks) or view_blocks
-    local blocks_out = {}
-    for _, b in ipairs(source_blocks) do
-      local bid = b.block_id
-      if bid then
-        local placed = placed_by_id[bid]
-        local bhost = b.host_id or ""
-        local is_local = (host_id == "" or bhost == "" or bhost == host_id)
-        local creator = b.creator_name or ""
-        local label = b.label or ""
-        local proc_info = nil
-        local term_title = nil
+  -- Merge union of list_blocks and session.view blocks so neither partial source drops blocks.
+  local merged_blocks = {}
+  local seen_blocks = {}
+  for _, b in ipairs((listed and listed.blocks) or {}) do
+    local bid = b.block_id
+    if bid and not seen_blocks[bid] then
+      seen_blocks[bid] = true
+      merged_blocks[#merged_blocks + 1] = b
+    end
+  end
+  for _, b in ipairs(view_blocks) do
+    local bid = b.block_id
+    if bid and not seen_blocks[bid] then
+      seen_blocks[bid] = true
+      merged_blocks[#merged_blocks + 1] = b
+    end
+  end
 
-        if is_local and creator == "com.superlogical.terminal" then
-          local p = rex.call("com.superlogical.terminal.process", {
+  local blocks_out = {}
+  for _, b in ipairs(merged_blocks) do
+    local bid = b.block_id
+    if bid then
+      local placed = placed_by_id[bid]
+      local bhost = b.host_id or ""
+      local is_local = (host_id == "" or bhost == "" or bhost == host_id)
+      local creator = b.creator_name or ""
+      local label = b.label or ""
+      local owner = b.owner or (placed and placed.owner) or nil
+      local proc_info = nil
+      local proc_error = nil
+      local term_title = nil
+
+      if is_local and creator == "com.superlogical.terminal" then
+        local p, perr = rex.call("com.superlogical.terminal.process", {
+          session_id = sid,
+          block_id = bid,
+          args = {},
+        })
+        if p then
+          proc_info = p
+        else
+          proc_error = tostring(perr or "terminal.process returned no data")
+          session_partial = true
+          add_warning("terminal.process failed for " .. tostring(bid) .. ": " .. proc_error)
+        end
+        if label == "" or label == "shell" then
+          local t = rex.call("com.superlogical.terminal.title", {
             session_id = sid,
             block_id = bid,
             args = {},
           })
-          if p then
-            proc_info = p
-          end
-          if label == "" or label == "shell" then
-            local t = rex.call("com.superlogical.terminal.title", {
-              session_id = sid,
-              block_id = bid,
-              args = {},
-            })
-            if t and t.title and t.title ~= "" then
-              term_title = t.title
-            end
+          if t and t.title and t.title ~= "" then
+            term_title = t.title
           end
         end
-
-        blocks_out[#blocks_out + 1] = {
-          block_id = bid,
-          label = label,
-          creator_name = creator,
-          flavor = b.flavor or "",
-          host_id = bhost,
-          is_local = is_local,
-          placement = b.placement or (placed and "placed" or "detached"),
-          window_id = (placed and placed.window_id) or b.window_id,
-          window_label = placed and placed.window_label or "",
-          window_index = placed and placed.window_index or nil,
-          layer_id = placed and placed.layer_id or nil,
-          layer_kind = placed and placed.layer_kind or nil,
-          layer_state = placed and placed.layer_state or nil,
-          is_focused = (placed and placed.is_focused) or false,
-          is_active_window = (placed and placed.is_active_window) or false,
-          terminal_title = term_title,
-          process = proc_info,
-        }
       end
-    end
 
-    sessions_out[#sessions_out + 1] = {
-      session_id = sid,
-      label = (view and view.label) or s.label or "",
-      active_window_id = active_window_id,
-      revision = (view and view.revision) or 0,
-      windows = windows_out,
-      blocks = blocks_out,
-    }
+      blocks_out[#blocks_out + 1] = {
+        block_id = bid,
+        label = label,
+        creator_name = creator,
+        flavor = b.flavor or "",
+        host_id = bhost,
+        owner = owner,
+        is_local = is_local,
+        placement = b.placement or (placed and "placed" or "detached"),
+        window_id = (placed and placed.window_id) or b.window_id,
+        window_label = placed and placed.window_label or "",
+        window_index = placed and placed.window_index or nil,
+        layer_id = placed and placed.layer_id or nil,
+        layer_kind = placed and placed.layer_kind or nil,
+        layer_state = placed and placed.layer_state or nil,
+        is_focused = (placed and placed.is_focused) or false,
+        is_active_window = (placed and placed.is_active_window) or false,
+        terminal_title = term_title,
+        process = proc_info,
+        process_error = proc_error,
+      }
+    end
   end
+
+  sessions_out[#sessions_out + 1] = {
+    session_id = sid,
+    label = (view and view.label) or s.label or "",
+    active_window_id = active_window_id,
+    revision = (view and view.revision) or 0,
+    partial = session_partial,
+    windows = windows_out,
+    blocks = blocks_out,
+  }
 end
 
 return {
@@ -155,6 +201,7 @@ return {
   rex_version = rex_version,
   server_pid = server_pid,
   sessions = sessions_out,
+  warnings = warnings_out,
 }
 "#;
 
@@ -164,20 +211,22 @@ local target_session_id = req.target_session_id
 local target_window_id = req.target_window_id
 local target_block_id = req.target_block_id
 
-if not target_session_id or not target_block_id then
-  return { ok = false, session_switched = false, error = "missing target session or block" }
+local has_block = (target_block_id ~= nil and target_block_id ~= "")
+local has_window = (target_window_id ~= nil and target_window_id ~= "")
+if not target_session_id or target_session_id == "" or (not has_block and not has_window) then
+  return { ok = false, session_switched = false, cross_session = false, error = "missing target session, tab, or block" }
 end
 
 local attached, attach_err = rex.call("session.attach_all", { event_scope = "session" })
 if not attached then
-  return { ok = false, session_switched = false, error = tostring(attach_err) }
+  return { ok = false, session_switched = false, cross_session = false, error = tostring(attach_err) }
 end
 
 if req.own_layer_kind == "floating"
   and req.own_layer_id and req.own_layer_id ~= ""
   and req.own_session_id == target_session_id
   and req.own_window_id ~= nil and req.own_window_id == target_window_id
-  and req.own_block_id ~= target_block_id
+  and (not has_block or req.own_block_id ~= target_block_id)
 then
   rex.call("session.set_layer_state", {
     session_id = req.own_session_id,
@@ -186,38 +235,122 @@ then
   })
 end
 
-local focused, focus_err = rex.call("session.focus_block", {
-  session_id = target_session_id,
-  block_id = target_block_id,
-})
+local focused, focus_err
+if has_block then
+  focused, focus_err = rex.call("session.focus_block", {
+    session_id = target_session_id,
+    block_id = target_block_id,
+  })
+else
+  focused, focus_err = rex.call("session.focus_window", {
+    session_id = target_session_id,
+    window_id = target_window_id,
+  })
+end
 if not focused then
-  return { ok = false, session_switched = false, error = tostring(focus_err) }
+  return { ok = false, session_switched = false, cross_session = false, error = tostring(focus_err) }
 end
 
-local session_switched = false
-local switch_note = nil
-if req.own_session_id == nil or req.own_session_id == "" or req.own_session_id ~= target_session_id then
-  local listed = rex.call("client.list", { kinds = { "app" } })
-  local apps = listed and listed.clients or nil
-  if apps and apps[1] and apps[1].client_id then
-    local sel_args = { session_id = target_session_id }
-    if target_window_id and target_window_id ~= "" then
-      sel_args.window_id = target_window_id
+local function list_contains(items, needle)
+  if type(items) ~= "table" or needle == nil or needle == "" then
+    return false
+  end
+  for _, v in ipairs(items) do
+    if v == needle then
+      return true
     end
-    local perf, perf_err = rex.call("client.perform", {
-      client_id = apps[1].client_id,
-      action = "session.select",
-      args = sel_args,
-      origin = "cli",
-      timeout_ms = 2000,
-    })
-    if perf then
-      session_switched = true
+  end
+  return false
+end
+
+local function client_rank(client)
+  local cid = client.client_id or ""
+  local info = client.info or {}
+  local principal = client.principal or {}
+  local is_macos = (info.platform == "macos")
+  local is_local_unix = (is_macos and principal.transport == "unix")
+
+  if req.preferred_client_id and req.preferred_client_id ~= "" and cid == req.preferred_client_id then
+    return 1
+  end
+  if req.own_owner_client_id and req.own_owner_client_id ~= "" and cid == req.own_owner_client_id then
+    return 2
+  end
+  if req.target_owner_client_id and req.target_owner_client_id ~= "" and cid == req.target_owner_client_id then
+    return 3
+  end
+  if is_local_unix and list_contains(client.session_ids, req.own_session_id) then
+    return 4
+  end
+  if is_local_unix and list_contains(client.session_ids, target_session_id) then
+    return 5
+  end
+  if is_local_unix then
+    return 6
+  end
+  if is_macos then
+    return 7
+  end
+  return 8
+end
+
+local cross_session = (req.own_session_id == nil or req.own_session_id == "" or req.own_session_id ~= target_session_id)
+local cross_tab = (not cross_session) and has_window and (req.own_window_id ~= target_window_id)
+local session_switched = false
+local client_selected = nil
+local switch_note = nil
+
+if cross_session or cross_tab then
+  local listed, list_err = rex.call("client.list", { kinds = { "app" } })
+  local candidates = {}
+  for idx, client in ipairs((listed and listed.clients) or {}) do
+    if client.client_id and client.connection_state ~= "lost" then
+      candidates[#candidates + 1] = {
+        id = client.client_id,
+        rank = client_rank(client),
+        idx = idx,
+      }
+    end
+  end
+  table.sort(candidates, function(a, b)
+    if a.rank ~= b.rank then
+      return a.rank < b.rank
+    end
+    return a.idx < b.idx
+  end)
+
+  if #candidates == 0 then
+    if list_err then
+      switch_note = tostring(list_err)
     else
-      switch_note = tostring(perf_err)
+      switch_note = "no connected Rex app client for navigation"
     end
   else
-    switch_note = "no connected Rex app client for cross-session switch"
+    local sel_args = { session_id = target_session_id }
+    if has_window then
+      sel_args.window_id = target_window_id
+    end
+    local last_err = nil
+    for _, cand in ipairs(candidates) do
+      local perf, perf_err = rex.call("client.perform", {
+        client_id = cand.id,
+        action = "session.select",
+        args = sel_args,
+        origin = "cli",
+        timeout_ms = 2000,
+      })
+      if perf then
+        session_switched = true
+        client_selected = cand.id
+        last_err = nil
+        break
+      else
+        last_err = tostring(perf_err)
+      end
+    end
+    if last_err then
+      switch_note = last_err
+    end
   end
 else
   session_switched = true
@@ -226,6 +359,8 @@ end
 return {
   ok = true,
   session_switched = session_switched,
+  cross_session = cross_session,
+  client_selected = client_selected,
   switch_note = switch_note,
 }
 "#;
@@ -300,6 +435,8 @@ pub struct RexSnapshot {
     pub server_pid: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_lua_vec")]
     pub sessions: Vec<RexSession>,
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -311,6 +448,8 @@ pub struct RexSession {
     pub active_window_id: Option<String>,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default)]
+    pub partial: bool,
     #[serde(default, deserialize_with = "deserialize_lua_vec")]
     pub windows: Vec<RexWindow>,
     #[serde(default, deserialize_with = "deserialize_lua_vec")]
@@ -341,6 +480,8 @@ pub struct RexBlock {
     pub flavor: String,
     #[serde(default)]
     pub host_id: String,
+    #[serde(default)]
+    pub owner: Option<String>,
     #[serde(default = "default_true")]
     pub is_local: bool,
     #[serde(default)]
@@ -365,6 +506,8 @@ pub struct RexBlock {
     pub terminal_title: Option<String>,
     #[serde(default)]
     pub process: Option<RexTerminalProcess>,
+    #[serde(default)]
+    pub process_error: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -413,16 +556,28 @@ pub struct RexExitInfo {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RexClientCandidate {
+    pub client_id: String,
+    pub platform: String,
+    pub transport: String,
+    pub connection_state: String,
+    pub session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JumpRequest {
     pub target_session_id: String,
     pub target_window_id: Option<String>,
-    pub target_block_id: String,
+    pub target_block_id: Option<String>,
+    pub target_owner_client_id: Option<String>,
     pub own_session_id: Option<String>,
     pub own_window_id: Option<String>,
     pub own_block_id: Option<String>,
     pub own_layer_id: Option<String>,
     pub own_layer_kind: Option<String>,
+    pub own_owner_client_id: Option<String>,
+    pub preferred_client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -432,9 +587,66 @@ pub struct JumpOutcome {
     #[serde(default)]
     pub session_switched: bool,
     #[serde(default)]
+    pub cross_session: bool,
+    #[serde(default)]
+    pub client_selected: Option<String>,
+    #[serde(default)]
     pub switch_note: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// Deterministic ranking of connected app clients matching `JUMP_LUA`.
+pub fn select_app_clients<'a>(
+    clients: &'a [RexClientCandidate],
+    req: &JumpRequest,
+) -> Vec<&'a str> {
+    let mut ranked: Vec<(u8, usize, &str)> = clients
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.client_id.is_empty() && c.connection_state != "lost")
+        .map(|(idx, c)| (client_rank(c, req), idx, c.client_id.as_str()))
+        .collect();
+    ranked.sort_by_key(|&(rank, idx, _)| (rank, idx));
+    ranked.into_iter().map(|(_, _, id)| id).collect()
+}
+
+fn client_rank(client: &RexClientCandidate, req: &JumpRequest) -> u8 {
+    let is_macos = client.platform == "macos";
+    let is_local_unix = is_macos && client.transport == "unix";
+    let has_session = |sid: Option<&str>| {
+        sid.is_some_and(|s| !s.is_empty() && client.session_ids.iter().any(|id| id == s))
+    };
+
+    if req
+        .preferred_client_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty() && id == client.client_id)
+    {
+        1
+    } else if req
+        .own_owner_client_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty() && id == client.client_id)
+    {
+        2
+    } else if req
+        .target_owner_client_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty() && id == client.client_id)
+    {
+        3
+    } else if is_local_unix && has_session(req.own_session_id.as_deref()) {
+        4
+    } else if is_local_unix && has_session(Some(&req.target_session_id)) {
+        5
+    } else if is_local_unix {
+        6
+    } else if is_macos {
+        7
+    } else {
+        8
+    }
 }
 
 pub fn resolve_rex_bin(override_path: Option<&Path>) -> Option<PathBuf> {
@@ -591,7 +803,7 @@ fn wait_interruptible(
 
 pub enum RexCommand {
     RefreshNow,
-    Jump(JumpRequest),
+    Jump(Box<JumpRequest>),
     SetPaused(bool),
     Shutdown,
 }
@@ -746,12 +958,14 @@ mod tests {
             "host_id": "299e7fa4-c498-4a1e-82a8-2add619589a1",
             "rex_version": "1.0.1",
             "server_pid": 1238,
-            "sessions": {}
+            "sessions": {},
+            "warnings": {}
         }"#;
         let snap = parse_snapshot_json(json).unwrap();
         assert_eq!(snap.rex_version, "1.0.1");
         assert_eq!(snap.server_pid, Some(1238));
         assert!(snap.sessions.is_empty());
+        assert!(snap.warnings.is_empty());
     }
 
     #[test]
@@ -767,7 +981,8 @@ mod tests {
                     "active_window_id": "window:1",
                     "revision": 12,
                     "windows": [
-                        { "window_id": "window:1", "label": "editor", "index": 1, "focused_block_id": "block:1", "is_active": true }
+                        { "window_id": "window:1", "label": "editor", "index": 1, "focused_block_id": "block:1", "is_active": true },
+                        { "window_id": "window:2", "label": "", "index": 2, "focused_block_id": "block:3", "is_active": false }
                     ],
                     "blocks": [
                         {
@@ -776,6 +991,7 @@ mod tests {
                             "creator_name": "com.superlogical.terminal",
                             "flavor": "com.superlogical.terminal.shell",
                             "host_id": "host-local",
+                            "owner": "client:mac",
                             "is_local": true,
                             "placement": "placed",
                             "window_id": "window:1",
@@ -795,6 +1011,40 @@ mod tests {
                             }
                         },
                         {
+                            "block_id": "block:float",
+                            "label": "scratch",
+                            "creator_name": "com.superlogical.terminal",
+                            "host_id": "host-local",
+                            "owner": "client:mac",
+                            "is_local": true,
+                            "placement": "placed",
+                            "window_id": "window:1",
+                            "window_label": "editor",
+                            "window_index": 1,
+                            "layer_id": "layer:float",
+                            "layer_kind": "floating",
+                            "is_focused": false,
+                            "is_active_window": true,
+                            "process": { "child": { "pid": 110, "user_id": 501, "name": "fish" }, "last_exit": null }
+                        },
+                        {
+                            "block_id": "block:3",
+                            "label": "tests",
+                            "creator_name": "com.superlogical.terminal",
+                            "host_id": "host-local",
+                            "owner": "client:mac",
+                            "is_local": true,
+                            "placement": "placed",
+                            "window_id": "window:2",
+                            "window_label": "",
+                            "window_index": 2,
+                            "layer_id": "layer:2",
+                            "layer_kind": "tiled",
+                            "is_focused": true,
+                            "is_active_window": false,
+                            "process": { "child": { "pid": 200, "user_id": 501, "name": "cargo" }, "last_exit": null }
+                        },
+                        {
                             "block_id": "block:2",
                             "label": "logs",
                             "creator_name": "com.superlogical.terminal",
@@ -808,10 +1058,28 @@ mod tests {
                     ]
                 },
                 {
-                    "session_id": "session:empty",
-                    "label": "empty",
-                    "windows": {},
-                    "blocks": {}
+                    "session_id": "session:bbb",
+                    "label": "background",
+                    "active_window_id": "window:b1",
+                    "windows": [
+                        { "window_id": "window:b1", "label": "api", "index": 1, "focused_block_id": "block:b1", "is_active": true }
+                    ],
+                    "blocks": [
+                        {
+                            "block_id": "block:b1",
+                            "label": "server",
+                            "creator_name": "com.superlogical.terminal",
+                            "host_id": "host-local",
+                            "is_local": true,
+                            "placement": "placed",
+                            "window_id": "window:b1",
+                            "window_label": "api",
+                            "window_index": 1,
+                            "layer_kind": "tiled",
+                            "is_focused": true,
+                            "is_active_window": true
+                        }
+                    ]
                 }
             ]
         }"#;
@@ -819,25 +1087,18 @@ mod tests {
         let snap = parse_snapshot_json(json).unwrap();
         assert_eq!(snap.sessions.len(), 2);
         let work = &snap.sessions[0];
-        assert_eq!(work.windows.len(), 1);
-        assert_eq!(work.blocks.len(), 2);
-        let dev = &work.blocks[0];
-        assert!(dev.is_focused);
+        assert_eq!(work.windows.len(), 2);
+        assert!(work.windows[0].is_active);
+        assert!(!work.windows[1].is_active);
+        assert_eq!(work.blocks.len(), 4);
+        assert_eq!(work.blocks[0].owner.as_deref(), Some("client:mac"));
+        assert_eq!(work.blocks[1].layer_kind.as_deref(), Some("floating"));
+        assert_eq!(work.blocks[2].window_id.as_deref(), Some("window:2"));
+        assert!(!work.blocks[2].is_active_window);
+        assert_eq!(work.blocks[3].placement, "detached");
         assert_eq!(
-            dev.process
-                .as_ref()
-                .unwrap()
-                .foreground
-                .as_ref()
-                .unwrap()
-                .script
-                .as_deref(),
-            Some("/tmp/run.py")
-        );
-        let logs = &work.blocks[1];
-        assert_eq!(logs.placement, "detached");
-        assert_eq!(
-            logs.process
+            work.blocks[3]
+                .process
                 .as_ref()
                 .unwrap()
                 .last_exit
@@ -846,9 +1107,113 @@ mod tests {
                 .exit_code,
             0
         );
-        assert!(logs.process.as_ref().unwrap().ancestors.is_empty());
-        assert!(snap.sessions[1].windows.is_empty());
-        assert!(snap.sessions[1].blocks.is_empty());
+        assert_eq!(snap.sessions[1].windows.len(), 1);
+        assert_eq!(snap.sessions[1].blocks.len(), 1);
+    }
+
+    #[test]
+    fn parses_partial_snapshot_warnings_and_process_errors() {
+        let json = r#"{
+            "host_id": "host-local",
+            "warnings": [
+                "session.view failed for session:broken: timeout",
+                "terminal.process failed for block:p1: permission denied"
+            ],
+            "sessions": [
+                {
+                    "session_id": "session:broken",
+                    "label": "broken",
+                    "partial": true,
+                    "windows": {},
+                    "blocks": [
+                        {
+                            "block_id": "block:p1",
+                            "label": "shell",
+                            "creator_name": "com.superlogical.terminal",
+                            "placement": "placed",
+                            "is_local": true,
+                            "process": null,
+                            "process_error": "permission denied"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let snap = parse_snapshot_json(json).unwrap();
+        assert_eq!(snap.warnings.len(), 2);
+        assert!(snap.sessions[0].partial);
+        assert_eq!(
+            snap.sessions[0].blocks[0].process_error.as_deref(),
+            Some("permission denied")
+        );
+    }
+
+    #[test]
+    fn selects_app_clients_by_priority_and_skips_lost() {
+        let clients = vec![
+            RexClientCandidate {
+                client_id: "client:ios".to_string(),
+                platform: "ios".to_string(),
+                transport: "tailscale".to_string(),
+                connection_state: "connected".to_string(),
+                session_ids: vec!["session:target".to_string()],
+            },
+            RexClientCandidate {
+                client_id: "client:lost-pref".to_string(),
+                platform: "macos".to_string(),
+                transport: "unix".to_string(),
+                connection_state: "lost".to_string(),
+                session_ids: vec!["session:own".to_string()],
+            },
+            RexClientCandidate {
+                client_id: "client:mac-other".to_string(),
+                platform: "macos".to_string(),
+                transport: "unix".to_string(),
+                connection_state: "connected".to_string(),
+                session_ids: vec![],
+            },
+            RexClientCandidate {
+                client_id: "client:mac-target".to_string(),
+                platform: "macos".to_string(),
+                transport: "unix".to_string(),
+                connection_state: "connected".to_string(),
+                session_ids: vec!["session:target".to_string()],
+            },
+            RexClientCandidate {
+                client_id: "client:mac-own".to_string(),
+                platform: "macos".to_string(),
+                transport: "unix".to_string(),
+                connection_state: "connected".to_string(),
+                session_ids: vec!["session:own".to_string()],
+            },
+            RexClientCandidate {
+                client_id: "client:owner".to_string(),
+                platform: "macos".to_string(),
+                transport: "unix".to_string(),
+                connection_state: "connected".to_string(),
+                session_ids: vec![],
+            },
+        ];
+
+        let req = JumpRequest {
+            target_session_id: "session:target".to_string(),
+            own_session_id: Some("session:own".to_string()),
+            own_owner_client_id: Some("client:owner".to_string()),
+            preferred_client_id: Some("client:lost-pref".to_string()),
+            ..JumpRequest::default()
+        };
+
+        let ordered = select_app_clients(&clients, &req);
+        assert_eq!(
+            ordered,
+            vec![
+                "client:owner",
+                "client:mac-own",
+                "client:mac-target",
+                "client:mac-other",
+                "client:ios",
+            ]
+        );
     }
 
     #[test]
@@ -860,10 +1225,14 @@ mod tests {
 
     #[test]
     fn parses_jump_outcome() {
-        let ok = parse_jump_json(r#"{"ok":true,"session_switched":false,"switch_note":"refused"}"#)
-            .unwrap();
+        let ok = parse_jump_json(
+            r#"{"ok":true,"session_switched":false,"cross_session":true,"client_selected":"client:1","switch_note":"refused"}"#,
+        )
+        .unwrap();
         assert!(ok.ok);
         assert!(!ok.session_switched);
+        assert!(ok.cross_session);
+        assert_eq!(ok.client_selected.as_deref(), Some("client:1"));
         assert_eq!(ok.switch_note.as_deref(), Some("refused"));
 
         let err = parse_jump_json(r#"{"ok":false,"session_switched":false,"error":"not_found"}"#)

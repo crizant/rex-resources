@@ -4,9 +4,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, RexState, RowKind};
+use crate::app::{App, PaneNesting, RexState, RowKind};
 use crate::config::{SortField, ViewMode};
-use crate::resources::PaneStatus;
+use crate::resources::{MetricsStatus, PaneStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WidthTier {
@@ -178,56 +178,63 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, tier: WidthTier) {
     }
     line1.extend(right_spans);
 
-    let panes_style = if app.view == ViewMode::Panes {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else {
-        Style::default().add_modifier(Modifier::DIM)
-    };
-    let sessions_style = if app.view == ViewMode::Sessions {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else {
-        Style::default().add_modifier(Modifier::DIM)
+    let tab_style = |mode: ViewMode| {
+        if app.view == mode {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        }
     };
 
     let totals = &snap.rex_totals;
+    let total_cpu = format_opt_cpu(totals.cpu_percent, totals.metrics_status);
+    let total_rss = format_opt_bytes(totals.rss_bytes, totals.metrics_status, false);
+    let total_rss_compact = format_opt_bytes(totals.rss_bytes, totals.metrics_status, true);
+    let total_procs = totals
+        .process_count
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "n/a".to_string());
+
     let mut line2 = vec![
-        Span::styled("Panes", panes_style),
-        Span::styled("  ", Style::default()),
-        Span::styled("Sessions", sessions_style),
+        Span::styled("Panes", tab_style(ViewMode::Panes)),
+        Span::raw("  "),
+        Span::styled("Tabs", tab_style(ViewMode::Tabs)),
+        Span::raw("  "),
+        Span::styled("Sessions", tab_style(ViewMode::Sessions)),
     ];
 
-    if area.width >= 68 {
+    if area.width >= 82 {
         line2.push(Span::styled(
             "  │  ",
             Style::default().add_modifier(Modifier::DIM),
         ));
         line2.push(Span::styled(
             format!(
-                "Rex: {}s · {}p · {} proc · CPU {} · RSS {}",
+                "Rex: {}s · {}t · {}p · {} proc · CPU {} · RSS {}",
                 totals.session_count,
+                totals.tab_count,
                 totals.pane_count,
-                totals.process_count,
-                format_cpu(totals.cpu_percent),
-                format_bytes(totals.rss_bytes),
+                total_procs,
+                total_cpu,
+                total_rss,
             ),
             Style::default().add_modifier(Modifier::DIM),
         ));
-    } else {
+    } else if area.width >= 52 {
         line2.push(Span::styled(
             "  │ ",
             Style::default().add_modifier(Modifier::DIM),
         ));
         line2.push(Span::styled(
             format!(
-                "{}s {}p · {} · {}",
+                "{}s {}t {}p · {} · {}",
                 totals.session_count,
+                totals.tab_count,
                 totals.pane_count,
-                format_cpu(totals.cpu_percent),
-                format_bytes_compact(totals.rss_bytes),
+                total_cpu,
+                total_rss_compact,
             ),
             Style::default().add_modifier(Modifier::DIM),
         ));
@@ -241,8 +248,9 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect, tier: WidthTier) {
 
 #[derive(Debug, Clone, Copy)]
 struct Columns {
-    session_w: usize,
-    pane_w: usize,
+    col1_w: usize,
+    col2_w: usize,
+    col3_w: usize,
     proc_w: usize,
     cpu_bar_w: usize,
     cpu_w: usize,
@@ -261,27 +269,64 @@ fn compute_columns(width: u16, tier: WidthTier, view: ViewMode) -> Columns {
             let rss_bar_w = 6;
             let rss_w = 9;
             let procs_w = 5;
-            let fixed = 2 + cpu_bar_w + 1 + cpu_w + 2 + rss_bar_w + 1 + rss_w + 2 + procs_w + 6;
-            let flex = w.saturating_sub(fixed);
-            let (session_w, pane_w, proc_w) = if view == ViewMode::Sessions {
-                let s = (flex * 38 / 100).max(16);
-                let p = (flex * 28 / 100).max(10);
-                (s, p, flex.saturating_sub(s + p).max(10))
+            if view == ViewMode::Panes {
+                // marker(2) + col1 + 2 + col2 + 2 + col3 + 2 + proc + 2 + cpu_bar + 1 + cpu + 2 + rss_bar + 1 + rss + 2 + procs
+                let fixed = 2
+                    + 2
+                    + 2
+                    + 2
+                    + 2
+                    + cpu_bar_w
+                    + 1
+                    + cpu_w
+                    + 2
+                    + rss_bar_w
+                    + 1
+                    + rss_w
+                    + 2
+                    + procs_w;
+                let flex = w.saturating_sub(fixed);
+                let col1_w = (flex * 20 / 100).clamp(10, 20);
+                let col2_w = (flex * 22 / 100).clamp(12, 22);
+                let col3_w = (flex * 30 / 100).max(12);
+                let proc_w = flex.saturating_sub(col1_w + col2_w + col3_w).max(10);
+                Columns {
+                    col1_w,
+                    col2_w,
+                    col3_w,
+                    proc_w,
+                    cpu_bar_w,
+                    cpu_w,
+                    rss_bar_w,
+                    rss_w,
+                    procs_w,
+                    show_procs: true,
+                }
             } else {
-                let s = (flex * 24 / 100).clamp(12, 26);
-                let p = (flex * 38 / 100).max(14);
-                (s, p, flex.saturating_sub(s + p).max(12))
-            };
-            Columns {
-                session_w,
-                pane_w,
-                proc_w,
-                cpu_bar_w,
-                cpu_w,
-                rss_bar_w,
-                rss_w,
-                procs_w,
-                show_procs: true,
+                let fixed =
+                    2 + 2 + 2 + 2 + cpu_bar_w + 1 + cpu_w + 2 + rss_bar_w + 1 + rss_w + 2 + procs_w;
+                let flex = w.saturating_sub(fixed);
+                let (col1_w, col2_w, proc_w) = if view == ViewMode::Sessions {
+                    let s = (flex * 38 / 100).max(16);
+                    let p = (flex * 28 / 100).max(12);
+                    (s, p, flex.saturating_sub(s + p).max(10))
+                } else {
+                    let s = (flex * 24 / 100).clamp(12, 24);
+                    let t = (flex * 42 / 100).max(16);
+                    (s, t, flex.saturating_sub(s + t).max(12))
+                };
+                Columns {
+                    col1_w,
+                    col2_w,
+                    col3_w: 0,
+                    proc_w,
+                    cpu_bar_w,
+                    cpu_w,
+                    rss_bar_w,
+                    rss_w,
+                    procs_w,
+                    show_procs: true,
+                }
             }
         }
         WidthTier::Medium => {
@@ -292,11 +337,12 @@ fn compute_columns(width: u16, tier: WidthTier, view: ViewMode) -> Columns {
             let procs_w = 5;
             let fixed = 2 + cpu_bar_w + 1 + cpu_w + 1 + rss_w + 1 + procs_w + 3;
             let flex = w.saturating_sub(fixed);
-            let pane_w = (flex * 62 / 100).max(16);
-            let proc_w = flex.saturating_sub(pane_w).max(10);
+            let col1_w = (flex * 64 / 100).max(18);
+            let proc_w = flex.saturating_sub(col1_w).max(10);
             Columns {
-                session_w: 0,
-                pane_w,
+                col1_w,
+                col2_w: 0,
+                col3_w: 0,
                 proc_w,
                 cpu_bar_w,
                 cpu_w,
@@ -313,10 +359,11 @@ fn compute_columns(width: u16, tier: WidthTier, view: ViewMode) -> Columns {
             let procs_w = if show_procs { 3 } else { 0 };
             let gaps = if show_procs { 4 } else { 3 };
             let fixed = 2 + cpu_w + rss_w + procs_w + gaps;
-            let pane_w = w.saturating_sub(fixed).max(8);
+            let col1_w = w.saturating_sub(fixed).max(8);
             Columns {
-                session_w: 0,
-                pane_w,
+                col1_w,
+                col2_w: 0,
+                col3_w: 0,
                 proc_w: 0,
                 cpu_bar_w: 0,
                 cpu_w,
@@ -336,147 +383,109 @@ fn render_column_header(frame: &mut Frame, app: &App, area: Rect, tier: WidthTie
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
 
-    let name_label = if app.sort_field == SortField::Name {
-        match app.view {
-            ViewMode::Panes => format!("PANE {}", app.sort_order.arrow()),
-            ViewMode::Sessions => format!("SESSION {}", app.sort_order.arrow()),
+    let name_style = if app.sort_field == SortField::Name {
+        active
+    } else {
+        dim
+    };
+    let cpu_style = if app.sort_field == SortField::Cpu {
+        active
+    } else {
+        dim
+    };
+    let rss_style = if app.sort_field == SortField::Memory {
+        active
+    } else {
+        dim
+    };
+
+    let with_arrow = |label: &str, field: SortField| {
+        if app.sort_field == field {
+            format!("{label} {}", app.sort_order.arrow())
+        } else {
+            label.to_string()
         }
-    } else {
-        match app.view {
-            ViewMode::Panes => "PANE".to_string(),
-            ViewMode::Sessions => "SESSION".to_string(),
-        }
     };
-    let cpu_label = if app.sort_field == SortField::Cpu {
-        format!("CPU {}", app.sort_order.arrow())
-    } else {
-        "CPU".to_string()
-    };
-    let rss_label = if app.sort_field == SortField::Memory {
-        format!("RSS {}", app.sort_order.arrow())
-    } else {
-        "RSS".to_string()
-    };
+
+    let cpu_label = with_arrow("CPU", SortField::Cpu);
+    let rss_label = with_arrow("RSS", SortField::Memory);
 
     let mut spans = vec![Span::styled("  ", dim)];
     match tier {
         WidthTier::Wide => {
-            if app.view == ViewMode::Sessions {
-                spans.push(Span::styled(
-                    pad_right(&name_label, cols.session_w),
-                    if app.sort_field == SortField::Name {
-                        active
-                    } else {
-                        dim
-                    },
-                ));
-                spans.push(Span::styled("  ", dim));
-                spans.push(Span::styled(pad_right("PANES", cols.pane_w), dim));
-            } else {
-                spans.push(Span::styled(pad_right("SESSION", cols.session_w), dim));
-                spans.push(Span::styled("  ", dim));
-                spans.push(Span::styled(
-                    pad_right(&name_label, cols.pane_w),
-                    if app.sort_field == SortField::Name {
-                        active
-                    } else {
-                        dim
-                    },
-                ));
+            match app.view {
+                ViewMode::Panes => {
+                    spans.push(Span::styled(pad_right("SESSION", cols.col1_w), dim));
+                    spans.push(Span::styled("  ", dim));
+                    spans.push(Span::styled(pad_right("TAB", cols.col2_w), dim));
+                    spans.push(Span::styled("  ", dim));
+                    spans.push(Span::styled(
+                        pad_right(&with_arrow("PANE", SortField::Name), cols.col3_w),
+                        name_style,
+                    ));
+                }
+                ViewMode::Tabs => {
+                    spans.push(Span::styled(pad_right("SESSION", cols.col1_w), dim));
+                    spans.push(Span::styled("  ", dim));
+                    spans.push(Span::styled(
+                        pad_right(&with_arrow("TAB", SortField::Name), cols.col2_w),
+                        name_style,
+                    ));
+                }
+                ViewMode::Sessions => {
+                    spans.push(Span::styled(
+                        pad_right(&with_arrow("SESSION", SortField::Name), cols.col1_w),
+                        name_style,
+                    ));
+                    spans.push(Span::styled("  ", dim));
+                    spans.push(Span::styled(pad_right("TABS / PANES", cols.col2_w), dim));
+                }
             }
             spans.push(Span::styled("  ", dim));
             spans.push(Span::styled(pad_right("PROCESS", cols.proc_w), dim));
             spans.push(Span::styled("  ", dim));
             spans.push(Span::styled(
                 pad_left(&cpu_label, cols.cpu_bar_w + 1 + cols.cpu_w),
-                if app.sort_field == SortField::Cpu {
-                    active
-                } else {
-                    dim
-                },
+                cpu_style,
             ));
             spans.push(Span::styled("  ", dim));
             spans.push(Span::styled(
                 pad_left(&rss_label, cols.rss_bar_w + 1 + cols.rss_w),
-                if app.sort_field == SortField::Memory {
-                    active
-                } else {
-                    dim
-                },
+                rss_style,
             ));
             spans.push(Span::styled("  ", dim));
             spans.push(Span::styled(pad_left("PROCS", cols.procs_w), dim));
         }
         WidthTier::Medium => {
-            let label = if app.view == ViewMode::Sessions {
-                if app.sort_field == SortField::Name {
-                    format!("SESSION {}", app.sort_order.arrow())
-                } else {
-                    "SESSION / PANE".to_string()
-                }
-            } else if app.sort_field == SortField::Name {
-                format!("SESSION / PANE {}", app.sort_order.arrow())
-            } else {
-                "SESSION / PANE".to_string()
+            let label = match app.view {
+                ViewMode::Panes => with_arrow("SESSION / TAB / PANE", SortField::Name),
+                ViewMode::Tabs => with_arrow("SESSION / TAB", SortField::Name),
+                ViewMode::Sessions => with_arrow("SESSION / PANE", SortField::Name),
             };
-            spans.push(Span::styled(
-                pad_right(&label, cols.pane_w),
-                if app.sort_field == SortField::Name {
-                    active
-                } else {
-                    dim
-                },
-            ));
+            spans.push(Span::styled(pad_right(&label, cols.col1_w), name_style));
             spans.push(Span::styled(" ", dim));
             spans.push(Span::styled(pad_right("PROCESS", cols.proc_w), dim));
             spans.push(Span::styled(" ", dim));
             spans.push(Span::styled(
                 pad_left(&cpu_label, cols.cpu_bar_w + 1 + cols.cpu_w),
-                if app.sort_field == SortField::Cpu {
-                    active
-                } else {
-                    dim
-                },
+                cpu_style,
             ));
             spans.push(Span::styled(" ", dim));
-            spans.push(Span::styled(
-                pad_left(&rss_label, cols.rss_w),
-                if app.sort_field == SortField::Memory {
-                    active
-                } else {
-                    dim
-                },
-            ));
+            spans.push(Span::styled(pad_left(&rss_label, cols.rss_w), rss_style));
             spans.push(Span::styled(" ", dim));
             spans.push(Span::styled(pad_left("PROCS", cols.procs_w), dim));
         }
         WidthTier::Narrow => {
-            spans.push(Span::styled(
-                pad_right(&name_label, cols.pane_w),
-                if app.sort_field == SortField::Name {
-                    active
-                } else {
-                    dim
-                },
-            ));
+            let label = match app.view {
+                ViewMode::Panes => with_arrow("TAB / PANE", SortField::Name),
+                ViewMode::Tabs => with_arrow("SESSION / TAB", SortField::Name),
+                ViewMode::Sessions => with_arrow("SESSION / PANE", SortField::Name),
+            };
+            spans.push(Span::styled(pad_right(&label, cols.col1_w), name_style));
             spans.push(Span::styled(" ", dim));
-            spans.push(Span::styled(
-                pad_left(&cpu_label, cols.cpu_w),
-                if app.sort_field == SortField::Cpu {
-                    active
-                } else {
-                    dim
-                },
-            ));
+            spans.push(Span::styled(pad_left(&cpu_label, cols.cpu_w), cpu_style));
             spans.push(Span::styled(" ", dim));
-            spans.push(Span::styled(
-                pad_left(&rss_label, cols.rss_w),
-                if app.sort_field == SortField::Memory {
-                    active
-                } else {
-                    dim
-                },
-            ));
+            spans.push(Span::styled(pad_left(&rss_label, cols.rss_w), rss_style));
             if cols.show_procs {
                 spans.push(Span::styled(" ", dim));
                 spans.push(Span::styled(pad_left("P", cols.procs_w), dim));
@@ -510,9 +519,10 @@ fn render_filter_bar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
-    // Store clickable tab hit boxes derived from the known header line 2 layout.
+    // Store clickable tab hit boxes matching header line 2: "Panes  Tabs  Sessions".
     app.hits.tab_panes = Rect::new(0, 1, 5, 1);
-    app.hits.tab_sessions = Rect::new(7, 1, 8, 1);
+    app.hits.tab_tabs = Rect::new(7, 1, 4, 1);
+    app.hits.tab_sessions = Rect::new(13, 1, 8, 1);
 
     if app.visible_rows.is_empty() {
         let msg = match &app.rex_state {
@@ -521,7 +531,11 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
             RexState::Connected if !app.filter.is_empty() => {
                 format!("No rows match filter \"{}\"", app.filter)
             }
-            RexState::Connected => "No local Rex terminal panes found.".to_string(),
+            RexState::Connected => match app.view {
+                ViewMode::Tabs => "No local Rex tabs found.".to_string(),
+                ViewMode::Sessions => "No local Rex sessions found.".to_string(),
+                ViewMode::Panes => "No local Rex terminal panes found.".to_string(),
+            },
         };
         let style = if matches!(app.rex_state, RexState::Error(_)) {
             Style::default().fg(Color::Red)
@@ -537,7 +551,7 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
         .snapshot
         .panes
         .iter()
-        .map(|p| p.rss_bytes)
+        .filter_map(|p| p.rss_bytes)
         .max()
         .unwrap_or(0)
         .max(256 * 1024 * 1024) as f32;
@@ -554,11 +568,6 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
             Style::default()
         };
 
-        let cpu_color = pane_cpu_color(row.cpu_percent);
-        let rss_color = rss_color(row.rss_bytes);
-        let cpu_ratio = (row.cpu_percent / 100.0).clamp(0.0, 1.0);
-        let rss_ratio = (row.rss_bytes as f32 / max_rss_scale).clamp(0.0, 1.0);
-
         let mut spans = Vec::new();
         let marker = if is_selected { "❯ " } else { "  " };
         spans.push(Span::styled(
@@ -573,28 +582,27 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
         match &row.kind {
             RowKind::Session {
                 label,
+                tab_count,
                 pane_count,
                 top_process,
+                partial,
                 expanded,
                 expandable,
                 ..
             } => {
                 let twisty = twisty_char(*expanded, *expandable);
-                let session_text = format!("{twisty} {label}");
-                let panes_text = if *pane_count == 1 {
-                    "1 pane".to_string()
-                } else {
-                    format!("{pane_count} panes")
-                };
+                let mark = if *partial { " !" } else { "" };
+                let session_text = format!("{twisty} {label}{mark}");
+                let counts_text = format!("{tab_count}t · {pane_count}p");
                 match tier {
                     WidthTier::Wide => {
                         spans.push(Span::styled(
-                            pad_right(&session_text, cols.session_w),
+                            pad_right(&session_text, cols.col1_w),
                             base_style.add_modifier(Modifier::BOLD),
                         ));
                         spans.push(Span::styled("  ", base_style));
                         spans.push(Span::styled(
-                            pad_right(&panes_text, cols.pane_w),
+                            pad_right(&counts_text, cols.col2_w),
                             base_style.add_modifier(Modifier::DIM),
                         ));
                         spans.push(Span::styled("  ", base_style));
@@ -604,9 +612,9 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
                         ));
                     }
                     WidthTier::Medium => {
-                        let combined = format!("{session_text} ({pane_count}p)");
+                        let combined = format!("{session_text} ({counts_text})");
                         spans.push(Span::styled(
-                            pad_right(&combined, cols.pane_w),
+                            pad_right(&combined, cols.col1_w),
                             base_style.add_modifier(Modifier::BOLD),
                         ));
                         spans.push(Span::styled(" ", base_style));
@@ -618,57 +626,132 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
                     WidthTier::Narrow => {
                         let combined = format!("{session_text} ({pane_count}p)");
                         spans.push(Span::styled(
-                            pad_right(&combined, cols.pane_w),
+                            pad_right(&combined, cols.col1_w),
                             base_style.add_modifier(Modifier::BOLD),
                         ));
                     }
                 }
             }
+            RowKind::Tab {
+                session_label,
+                label,
+                pane_count,
+                is_active,
+                is_detached_group,
+                top_process,
+                expanded,
+                expandable,
+                ..
+            } => {
+                let twisty = twisty_char(*expanded, *expandable);
+                let active_dot = if *is_active { "● " } else { "" };
+                let tab_text = format!("{twisty} {active_dot}{label} ({pane_count}p)");
+                let tab_style = if *is_detached_group {
+                    base_style.fg(Color::Yellow)
+                } else {
+                    base_style.add_modifier(Modifier::BOLD)
+                };
+                match tier {
+                    WidthTier::Wide => {
+                        spans.push(Span::styled(
+                            pad_right(session_label, cols.col1_w),
+                            base_style.add_modifier(Modifier::DIM),
+                        ));
+                        spans.push(Span::styled("  ", base_style));
+                        spans.push(Span::styled(pad_right(&tab_text, cols.col2_w), tab_style));
+                        spans.push(Span::styled("  ", base_style));
+                        spans.push(Span::styled(
+                            pad_right(top_process, cols.proc_w),
+                            base_style,
+                        ));
+                    }
+                    WidthTier::Medium => {
+                        let combined = format!("{twisty} {active_dot}{session_label} / {label}");
+                        spans.push(Span::styled(pad_right(&combined, cols.col1_w), tab_style));
+                        spans.push(Span::styled(" ", base_style));
+                        spans.push(Span::styled(
+                            pad_right(top_process, cols.proc_w),
+                            base_style,
+                        ));
+                    }
+                    WidthTier::Narrow => {
+                        let combined = format!("{twisty} {session_label} / {label}");
+                        spans.push(Span::styled(pad_right(&combined, cols.col1_w), tab_style));
+                    }
+                }
+            }
             RowKind::Pane {
                 session_label,
+                tab_label,
                 pane_label,
                 foreground_process,
                 status,
+                is_detached,
                 is_focused,
-                in_session_tree,
+                nesting,
                 expanded,
                 expandable,
                 ..
             } => {
                 let twisty = twisty_char(*expanded, *expandable);
                 let focus_dot = if *is_focused { "● " } else { "" };
-                let badge = match status {
-                    PaneStatus::Detached => " [det]",
-                    PaneStatus::Exited => " [exit]",
-                    PaneStatus::Running | PaneStatus::Idle => "",
-                };
-                let pane_text = if *in_session_tree {
-                    format!("  {twisty} {focus_dot}{pane_label}{badge}")
-                } else {
-                    format!("{twisty} {focus_dot}{pane_label}{badge}")
+                let badge = match (status, *is_detached) {
+                    (PaneStatus::Unavailable, true) => " [det·n/a]",
+                    (PaneStatus::Unavailable, false) => " [n/a]",
+                    (PaneStatus::Exited, true) => " [det·exit]",
+                    (PaneStatus::Exited, false) => " [exit]",
+                    (PaneStatus::Running, true) => " [det]",
+                    (PaneStatus::Running, false) => "",
                 };
                 let proc_style = match status {
-                    PaneStatus::Exited | PaneStatus::Idle => base_style.add_modifier(Modifier::DIM),
-                    PaneStatus::Detached => base_style.fg(Color::Yellow),
+                    PaneStatus::Exited => base_style.add_modifier(Modifier::DIM),
+                    PaneStatus::Unavailable => base_style.fg(Color::Yellow),
+                    PaneStatus::Running if *is_detached => base_style.fg(Color::Yellow),
                     PaneStatus::Running => base_style,
                 };
                 match tier {
                     WidthTier::Wide => {
-                        if app.view == ViewMode::Sessions {
-                            spans.push(Span::styled(
-                                pad_right(&pane_text, cols.session_w),
-                                base_style,
-                            ));
-                            spans.push(Span::styled("  ", base_style));
-                            spans.push(Span::styled(pad_right("", cols.pane_w), base_style));
-                        } else {
-                            spans.push(Span::styled(
-                                pad_right(session_label, cols.session_w),
-                                base_style.add_modifier(Modifier::DIM),
-                            ));
-                            spans.push(Span::styled("  ", base_style));
-                            spans
-                                .push(Span::styled(pad_right(&pane_text, cols.pane_w), base_style));
+                        match nesting {
+                            PaneNesting::TopLevel => {
+                                let pane_text = format!("{twisty} {focus_dot}{pane_label}{badge}");
+                                spans.push(Span::styled(
+                                    pad_right(session_label, cols.col1_w),
+                                    base_style.add_modifier(Modifier::DIM),
+                                ));
+                                spans.push(Span::styled("  ", base_style));
+                                spans.push(Span::styled(
+                                    pad_right(tab_label, cols.col2_w),
+                                    base_style.add_modifier(Modifier::DIM),
+                                ));
+                                spans.push(Span::styled("  ", base_style));
+                                spans.push(Span::styled(
+                                    pad_right(&pane_text, cols.col3_w),
+                                    base_style,
+                                ));
+                            }
+                            PaneNesting::UnderTab => {
+                                let pane_text =
+                                    format!("  {twisty} {focus_dot}{pane_label}{badge}");
+                                spans.push(Span::styled(pad_right("", cols.col1_w), base_style));
+                                spans.push(Span::styled("  ", base_style));
+                                spans.push(Span::styled(
+                                    pad_right(&pane_text, cols.col2_w),
+                                    base_style,
+                                ));
+                            }
+                            PaneNesting::UnderSession => {
+                                let pane_text =
+                                    format!("  {twisty} {focus_dot}{pane_label}{badge}");
+                                spans.push(Span::styled(
+                                    pad_right(&pane_text, cols.col1_w),
+                                    base_style,
+                                ));
+                                spans.push(Span::styled("  ", base_style));
+                                spans.push(Span::styled(
+                                    pad_right(tab_label, cols.col2_w),
+                                    base_style.add_modifier(Modifier::DIM),
+                                ));
+                            }
                         }
                         spans.push(Span::styled("  ", base_style));
                         spans.push(Span::styled(
@@ -677,17 +760,18 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
                         ));
                     }
                     WidthTier::Medium => {
-                        let combined = if *in_session_tree {
-                            pane_text
-                        } else {
-                            format!("{session_label} / {pane_label}{badge}")
+                        let combined = match nesting {
+                            PaneNesting::TopLevel => {
+                                format!("{twisty} {focus_dot}{session_label} / {tab_label} / {pane_label}{badge}")
+                            }
+                            PaneNesting::UnderTab => {
+                                format!("  {twisty} {focus_dot}{pane_label}{badge}")
+                            }
+                            PaneNesting::UnderSession => {
+                                format!("  {twisty} {focus_dot}[{tab_label}] {pane_label}{badge}")
+                            }
                         };
-                        let prefixed = if *in_session_tree {
-                            combined
-                        } else {
-                            format!("{twisty} {focus_dot}{combined}")
-                        };
-                        spans.push(Span::styled(pad_right(&prefixed, cols.pane_w), base_style));
+                        spans.push(Span::styled(pad_right(&combined, cols.col1_w), base_style));
                         spans.push(Span::styled(" ", base_style));
                         spans.push(Span::styled(
                             pad_right(foreground_process, cols.proc_w),
@@ -695,12 +779,20 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
                         ));
                     }
                     WidthTier::Narrow => {
-                        let label = if *in_session_tree {
-                            format!("{twisty} {pane_label}{badge}")
-                        } else {
-                            format!("{twisty} {pane_label} · {foreground_process}")
+                        let label = match nesting {
+                            PaneNesting::TopLevel => {
+                                format!(
+                                    "{twisty} {tab_label} / {pane_label} · {foreground_process}"
+                                )
+                            }
+                            PaneNesting::UnderTab => {
+                                format!(" {twisty} {pane_label}{badge}")
+                            }
+                            PaneNesting::UnderSession => {
+                                format!(" {twisty} [{tab_label}] {pane_label}{badge}")
+                            }
                         };
-                        spans.push(Span::styled(pad_right(&label, cols.pane_w), base_style));
+                        spans.push(Span::styled(pad_right(&label, cols.col1_w), base_style));
                     }
                 }
             }
@@ -719,97 +811,127 @@ fn render_rows(frame: &mut Frame, app: &mut App, area: Rect, tier: WidthTier) {
                 };
                 match tier {
                     WidthTier::Wide => {
-                        let full = cols.session_w + 2 + cols.pane_w + 2 + cols.proc_w;
+                        let full = if app.view == ViewMode::Panes {
+                            cols.col1_w + 2 + cols.col2_w + 2 + cols.col3_w + 2 + cols.proc_w
+                        } else {
+                            cols.col1_w + 2 + cols.col2_w + 2 + cols.proc_w
+                        };
                         spans.push(Span::styled(pad_right(&label, full), text_style));
                     }
                     WidthTier::Medium => {
-                        let full = cols.pane_w + 1 + cols.proc_w;
+                        let full = cols.col1_w + 1 + cols.proc_w;
                         spans.push(Span::styled(pad_right(&label, full), text_style));
                     }
                     WidthTier::Narrow => {
-                        spans.push(Span::styled(pad_right(&label, cols.pane_w), text_style));
+                        spans.push(Span::styled(pad_right(&label, cols.col1_w), text_style));
                     }
                 }
             }
         }
 
-        let procs_str = row
-            .process_count
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "—".to_string());
+        let procs_str =
+            row.process_count
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| match row.metrics_status {
+                    MetricsStatus::Unavailable => "n/a".to_string(),
+                    MetricsStatus::Verified | MetricsStatus::Partial => "—".to_string(),
+                });
+
+        let cpu_text = format_opt_cpu(row.cpu_percent, row.metrics_status);
+        let rss_text =
+            format_opt_bytes(row.rss_bytes, row.metrics_status, tier == WidthTier::Narrow);
+        let cpu_color = match (row.metrics_status, row.cpu_percent) {
+            (MetricsStatus::Unavailable, _) => Color::Yellow,
+            (_, Some(pct)) => pane_cpu_color(pct),
+            (_, None) => Color::Yellow,
+        };
+        let rss_color_val = match (row.metrics_status, row.rss_bytes) {
+            (MetricsStatus::Unavailable, _) => Color::Yellow,
+            (_, Some(bytes)) => rss_color(bytes),
+            (_, None) => Color::Yellow,
+        };
+        let procs_style = if row.metrics_status == MetricsStatus::Unavailable {
+            base_style.fg(Color::Yellow)
+        } else {
+            base_style.add_modifier(Modifier::DIM)
+        };
 
         match tier {
             WidthTier::Wide => {
                 spans.push(Span::styled("  ", base_style));
-                spans.push(bar_span_with_base(
-                    cpu_ratio,
+                spans.push(opt_bar_span(
+                    row.cpu_percent.map(|c| (c / 100.0).clamp(0.0, 1.0)),
+                    row.metrics_status,
                     cols.cpu_bar_w,
                     cpu_color,
                     base_style,
                 ));
                 spans.push(Span::styled(" ", base_style));
                 spans.push(Span::styled(
-                    pad_left(&format_cpu(row.cpu_percent), cols.cpu_w),
+                    pad_left(&cpu_text, cols.cpu_w),
                     base_style.fg(cpu_color),
                 ));
                 spans.push(Span::styled("  ", base_style));
-                spans.push(bar_span_with_base(
-                    rss_ratio,
+                spans.push(opt_bar_span(
+                    row.rss_bytes
+                        .map(|b| (b as f32 / max_rss_scale).clamp(0.0, 1.0)),
+                    row.metrics_status,
                     cols.rss_bar_w,
-                    rss_color,
+                    rss_color_val,
                     base_style,
                 ));
                 spans.push(Span::styled(" ", base_style));
                 spans.push(Span::styled(
-                    pad_left(&format_bytes(row.rss_bytes), cols.rss_w),
-                    base_style.fg(rss_color),
+                    pad_left(&rss_text, cols.rss_w),
+                    base_style.fg(rss_color_val),
                 ));
                 spans.push(Span::styled("  ", base_style));
                 spans.push(Span::styled(
                     pad_left(&procs_str, cols.procs_w),
-                    base_style.add_modifier(Modifier::DIM),
+                    procs_style,
                 ));
             }
             WidthTier::Medium => {
                 spans.push(Span::styled(" ", base_style));
-                spans.push(bar_span_with_base(
-                    cpu_ratio,
+                spans.push(opt_bar_span(
+                    row.cpu_percent.map(|c| (c / 100.0).clamp(0.0, 1.0)),
+                    row.metrics_status,
                     cols.cpu_bar_w,
                     cpu_color,
                     base_style,
                 ));
                 spans.push(Span::styled(" ", base_style));
                 spans.push(Span::styled(
-                    pad_left(&format_cpu(row.cpu_percent), cols.cpu_w),
+                    pad_left(&cpu_text, cols.cpu_w),
                     base_style.fg(cpu_color),
                 ));
                 spans.push(Span::styled(" ", base_style));
                 spans.push(Span::styled(
-                    pad_left(&format_bytes(row.rss_bytes), cols.rss_w),
-                    base_style.fg(rss_color),
+                    pad_left(&rss_text, cols.rss_w),
+                    base_style.fg(rss_color_val),
                 ));
                 spans.push(Span::styled(" ", base_style));
                 spans.push(Span::styled(
                     pad_left(&procs_str, cols.procs_w),
-                    base_style.add_modifier(Modifier::DIM),
+                    procs_style,
                 ));
             }
             WidthTier::Narrow => {
                 spans.push(Span::styled(" ", base_style));
                 spans.push(Span::styled(
-                    pad_left(&format_cpu(row.cpu_percent), cols.cpu_w),
+                    pad_left(&cpu_text, cols.cpu_w),
                     base_style.fg(cpu_color),
                 ));
                 spans.push(Span::styled(" ", base_style));
                 spans.push(Span::styled(
-                    pad_left(&format_bytes_compact(row.rss_bytes), cols.rss_w),
-                    base_style.fg(rss_color),
+                    pad_left(&rss_text, cols.rss_w),
+                    base_style.fg(rss_color_val),
                 ));
                 if cols.show_procs {
                     spans.push(Span::styled(" ", base_style));
                     spans.push(Span::styled(
                         pad_left(&procs_str, cols.procs_w),
-                        base_style.add_modifier(Modifier::DIM),
+                        procs_style,
                     ));
                 }
             }
@@ -830,6 +952,21 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, tier: WidthTier) {
                 "connecting…".to_string(),
                 Style::default().add_modifier(Modifier::DIM),
             ),
+            RexState::Connected if app.snapshot.partial_discovery => {
+                let count = app
+                    .snapshot
+                    .warnings
+                    .len()
+                    .max(app.snapshot.rex_totals.unavailable_pane_count);
+                (
+                    format!(
+                        "{} · partial ({})",
+                        format_interval(app.refresh_interval_ms),
+                        count.max(1)
+                    ),
+                    Style::default().fg(Color::Yellow),
+                )
+            }
             RexState::Connected => (
                 format!("{} · live", format_interval(app.refresh_interval_ms)),
                 Style::default().fg(Color::Green),
@@ -844,6 +981,11 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, tier: WidthTier) {
     let left_span = if let Some((msg, _)) = &app.status_notice {
         Span::styled(
             truncate_chars(msg, left_budget),
+            Style::default().fg(Color::Yellow),
+        )
+    } else if let Some(warn) = app.snapshot.warnings.first() {
+        Span::styled(
+            truncate_chars(&format!("⚠ {warn}"), left_budget),
             Style::default().fg(Color::Yellow),
         )
     } else {
@@ -871,8 +1013,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect, tier: WidthTier) {
 }
 
 fn render_help_overlay(frame: &mut Frame, area: Rect) {
-    let width = 62.min(area.width.saturating_sub(4)).max(24);
-    let height = 20.min(area.height.saturating_sub(2)).max(10);
+    let width = 64.min(area.width.saturating_sub(4)).max(24);
+    let height = 21.min(area.height.saturating_sub(2)).max(10);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     let modal = Rect::new(x, y, width, height);
@@ -890,16 +1032,16 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
             Span::raw("Move selection (Home/g, End/G, PgUp/PgDn)"),
         ]),
         Line::from(vec![
-            Span::styled("Tab            ", Style::default().fg(Color::Cyan)),
-            Span::raw("Switch between Panes and Sessions views"),
+            Span::styled("Tab / Shift+Tab", Style::default().fg(Color::Cyan)),
+            Span::raw(" Switch between Panes, Tabs, and Sessions views"),
         ]),
         Line::from(vec![
             Span::styled("Enter          ", Style::default().fg(Color::Cyan)),
-            Span::raw("Jump to the selected Rex pane"),
+            Span::raw("Jump to the selected Rex pane or tab"),
         ]),
         Line::from(vec![
             Span::styled("Space, h/l     ", Style::default().fg(Color::Cyan)),
-            Span::raw("Expand or collapse process tree / session"),
+            Span::raw("Expand or collapse process tree / tab / session"),
         ]),
         Line::from(vec![
             Span::styled("c / m / n      ", Style::default().fg(Color::Cyan)),
@@ -911,7 +1053,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("/              ", Style::default().fg(Color::Cyan)),
-            Span::raw("Filter rows (Enter keep, Esc clear)"),
+            Span::raw("Filter session/tab/pane/process (Esc clear)"),
         ]),
         Line::from(vec![
             Span::styled("p              ", Style::default().fg(Color::Cyan)),
@@ -923,7 +1065,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("Mouse          ", Style::default().fg(Color::Cyan)),
-            Span::raw("Scroll list, click tabs or rows"),
+            Span::raw("Scroll list, click views or rows"),
         ]),
         Line::from(""),
         Line::from(Span::styled(
@@ -935,7 +1077,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
             Style::default().add_modifier(Modifier::DIM),
         )),
         Line::from(Span::styled(
-            "Detached daemons reparented away from a pane tree are not attributed.",
+            "n/a = metrics unavailable (RPC error, missing root, or rejected reused PID). * = partial aggregate.",
             Style::default().add_modifier(Modifier::DIM),
         )),
     ];
@@ -958,6 +1100,19 @@ fn twisty_char(expanded: bool, expandable: bool) -> &'static str {
 
 fn bar_span(ratio: f32, width: usize, color: Color) -> Span<'static> {
     bar_span_with_base(ratio, width, color, Style::default())
+}
+
+fn opt_bar_span(
+    ratio: Option<f32>,
+    status: MetricsStatus,
+    width: usize,
+    color: Color,
+    base: Style,
+) -> Span<'static> {
+    if status == MetricsStatus::Unavailable || ratio.is_none() {
+        return Span::styled(" ".repeat(width), base);
+    }
+    bar_span_with_base(ratio.unwrap_or(0.0), width, color, base)
 }
 
 fn bar_span_with_base(ratio: f32, width: usize, color: Color, base: Style) -> Span<'static> {
@@ -1026,6 +1181,14 @@ pub fn format_cpu(pct: f32) -> String {
     }
 }
 
+fn format_opt_cpu(pct: Option<f32>, status: MetricsStatus) -> String {
+    match (status, pct) {
+        (MetricsStatus::Unavailable, _) | (_, None) => "n/a".to_string(),
+        (MetricsStatus::Partial, Some(v)) => format!("{}*", format_cpu(v)),
+        (MetricsStatus::Verified, Some(v)) => format_cpu(v),
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
@@ -1039,6 +1202,19 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.0} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn format_opt_bytes(bytes: Option<u64>, status: MetricsStatus, compact: bool) -> String {
+    let fmt = if compact {
+        format_bytes_compact
+    } else {
+        format_bytes
+    };
+    match (status, bytes) {
+        (MetricsStatus::Unavailable, _) | (_, None) => "n/a".to_string(),
+        (MetricsStatus::Partial, Some(v)) => format!("{}*", fmt(v)),
+        (MetricsStatus::Verified, Some(v)) => fmt(v),
     }
 }
 
@@ -1108,6 +1284,7 @@ mod tests {
     use crate::config::Config;
     use crate::resources::{
         MonitorSnapshot, PaneMetrics, PaneStatus, ProcessNode, RexTotals, SessionMetrics,
+        TabMetrics,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -1122,15 +1299,20 @@ mod tests {
             session_label: "rex-app".to_string(),
             window_id: Some("window:1".to_string()),
             window_label: "dev".to_string(),
+            tab_label: "dev".to_string(),
             window_index: Some(1),
             layer_kind: Some("tiled".to_string()),
+            owner: Some("client:1".to_string()),
             label: "backend".to_string(),
             foreground_process: "cargo test".to_string(),
             status: PaneStatus::Running,
+            is_detached: false,
             is_focused: true,
-            cpu_percent: 142.5,
-            rss_bytes: 1_200_000_000,
-            process_count: 3,
+            metrics_status: MetricsStatus::Verified,
+            attribution_note: None,
+            cpu_percent: Some(142.5),
+            rss_bytes: Some(1_200_000_000),
+            process_count: Some(3),
             root_pid: Some(100),
             tree: vec![ProcessNode {
                 pid: 100,
@@ -1158,24 +1340,51 @@ mod tests {
             system_total_memory_bytes: 32_000_000_000,
             rex_totals: RexTotals {
                 session_count: 1,
+                tab_count: 1,
                 pane_count: 1,
-                process_count: 3,
-                cpu_percent: 142.5,
-                rss_bytes: 1_200_000_000,
+                unavailable_pane_count: 0,
+                process_count: Some(3),
+                cpu_percent: Some(142.5),
+                rss_bytes: Some(1_200_000_000),
+                metrics_status: MetricsStatus::Verified,
             },
             sessions: vec![SessionMetrics {
                 session_id: "session:1".to_string(),
                 label: "rex-app".to_string(),
                 active_window_id: Some("window:1".to_string()),
+                partial: false,
+                tab_count: 1,
                 pane_count: 1,
-                process_count: 3,
-                cpu_percent: 142.5,
-                rss_bytes: 1_200_000_000,
+                unavailable_pane_count: 0,
+                process_count: Some(3),
+                cpu_percent: Some(142.5),
+                rss_bytes: Some(1_200_000_000),
+                metrics_status: MetricsStatus::Verified,
+                top_process: "cargo test".to_string(),
+                panes: vec![pane.clone()],
+            }],
+            tabs: vec![TabMetrics {
+                tab_key: "window:1".to_string(),
+                session_id: "session:1".to_string(),
+                session_label: "rex-app".to_string(),
+                window_id: Some("window:1".to_string()),
+                window_index: Some(1),
+                label: "dev".to_string(),
+                is_active: true,
+                is_detached_group: false,
+                pane_count: 1,
+                unavailable_pane_count: 0,
+                process_count: Some(3),
+                cpu_percent: Some(142.5),
+                rss_bytes: Some(1_200_000_000),
+                metrics_status: MetricsStatus::Verified,
                 top_process: "cargo test".to_string(),
                 panes: vec![pane.clone()],
             }],
             panes: vec![pane],
             own_pane: None,
+            warnings: Vec::new(),
+            partial_discovery: false,
         });
         app
     }
@@ -1193,7 +1402,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_wide_medium_narrow_and_tiny_layouts_without_panicking() {
+    fn renders_wide_medium_narrow_and_tiny_layouts_with_tab_column() {
         for (w, h) in [(130, 32), (80, 24), (56, 18), (40, 8)] {
             let mut app = demo_app();
             app.expanded_panes.insert("block:1".to_string());
@@ -1204,6 +1413,10 @@ mod tests {
             let text = buffer_text(&terminal);
             assert!(text.contains("rex-resources"), "missing title at {w}x{h}");
             assert!(text.contains("backend"), "missing pane at {w}x{h}");
+            assert!(text.contains("dev"), "missing tab label at {w}x{h}");
+            if w == 130 {
+                assert!(text.contains("TAB"), "missing TAB column header");
+            }
             if w == 80 {
                 let first_line = text.lines().next().unwrap();
                 assert!(
@@ -1215,10 +1428,42 @@ mod tests {
     }
 
     #[test]
-    fn renders_sessions_filter_help_empty_and_error_states() {
+    fn renders_tabs_sessions_partial_warnings_and_unavailable_metrics() {
         let mut app = demo_app();
+        // Mark pane unavailable and add partial discovery warning.
+        let mut snap = app.snapshot.clone();
+        snap.warnings.push("session.view failed".to_string());
+        snap.partial_discovery = true;
+        snap.panes[0].status = PaneStatus::Unavailable;
+        snap.panes[0].metrics_status = MetricsStatus::Unavailable;
+        snap.panes[0].cpu_percent = None;
+        snap.panes[0].rss_bytes = None;
+        snap.panes[0].process_count = None;
+        snap.panes[0].foreground_process = "(unavailable)".to_string();
+        snap.rex_totals.metrics_status = MetricsStatus::Unavailable;
+        snap.rex_totals.cpu_percent = None;
+        snap.rex_totals.rss_bytes = None;
+        snap.rex_totals.process_count = None;
+        app.apply_snapshot(snap);
+
+        let mut terminal = Terminal::new(TestBackend::new(112, 28)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let panes_text = buffer_text(&terminal);
+        assert!(
+            panes_text.contains("n/a"),
+            "expected n/a for unavailable pane"
+        );
+        assert!(panes_text.contains("partial"), "expected partial indicator");
+        assert!(
+            panes_text.contains("session.view failed"),
+            "expected warning"
+        );
+
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        let mut terminal = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("dev"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         assert!(buffer_text(&terminal).contains("rex-app"));
 
@@ -1233,7 +1478,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let help_text = buffer_text(&terminal);
         assert!(help_text.contains("Shortcuts & Metrics"));
-        assert!(help_text.contains("logical core"));
+        assert!(help_text.contains("Panes, Tabs, and Sessions"));
 
         let mut err_app = App::new(&Config::default());
         err_app.set_rex_state(RexState::Error("server offline".to_string()));

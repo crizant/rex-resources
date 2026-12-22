@@ -10,9 +10,16 @@ use crate::rex::{RexBlock, RexProcessInfo, RexSnapshot};
 #[serde(rename_all = "lowercase")]
 pub enum PaneStatus {
     Running,
-    Detached,
     Exited,
-    Idle,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetricsStatus {
+    Verified,
+    Partial,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -33,17 +40,42 @@ pub struct PaneMetrics {
     pub session_label: String,
     pub window_id: Option<String>,
     pub window_label: String,
+    pub tab_label: String,
     pub window_index: Option<usize>,
     pub layer_kind: Option<String>,
+    pub owner: Option<String>,
     pub label: String,
     pub foreground_process: String,
     pub status: PaneStatus,
+    pub is_detached: bool,
     pub is_focused: bool,
-    pub cpu_percent: f32,
-    pub rss_bytes: u64,
-    pub process_count: usize,
+    pub metrics_status: MetricsStatus,
+    pub attribution_note: Option<String>,
+    pub cpu_percent: Option<f32>,
+    pub rss_bytes: Option<u64>,
+    pub process_count: Option<usize>,
     pub root_pid: Option<u32>,
     pub tree: Vec<ProcessNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TabMetrics {
+    pub tab_key: String,
+    pub session_id: String,
+    pub session_label: String,
+    pub window_id: Option<String>,
+    pub window_index: Option<usize>,
+    pub label: String,
+    pub is_active: bool,
+    pub is_detached_group: bool,
+    pub pane_count: usize,
+    pub unavailable_pane_count: usize,
+    pub process_count: Option<usize>,
+    pub cpu_percent: Option<f32>,
+    pub rss_bytes: Option<u64>,
+    pub metrics_status: MetricsStatus,
+    pub top_process: String,
+    pub panes: Vec<PaneMetrics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -51,21 +83,43 @@ pub struct SessionMetrics {
     pub session_id: String,
     pub label: String,
     pub active_window_id: Option<String>,
+    pub partial: bool,
+    pub tab_count: usize,
     pub pane_count: usize,
-    pub process_count: usize,
-    pub cpu_percent: f32,
-    pub rss_bytes: u64,
+    pub unavailable_pane_count: usize,
+    pub process_count: Option<usize>,
+    pub cpu_percent: Option<f32>,
+    pub rss_bytes: Option<u64>,
+    pub metrics_status: MetricsStatus,
     pub top_process: String,
     pub panes: Vec<PaneMetrics>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RexTotals {
     pub session_count: usize,
+    pub tab_count: usize,
     pub pane_count: usize,
-    pub process_count: usize,
-    pub cpu_percent: f32,
-    pub rss_bytes: u64,
+    pub unavailable_pane_count: usize,
+    pub process_count: Option<usize>,
+    pub cpu_percent: Option<f32>,
+    pub rss_bytes: Option<u64>,
+    pub metrics_status: MetricsStatus,
+}
+
+impl Default for RexTotals {
+    fn default() -> Self {
+        Self {
+            session_count: 0,
+            tab_count: 0,
+            pane_count: 0,
+            unavailable_pane_count: 0,
+            process_count: Some(0),
+            cpu_percent: Some(0.0),
+            rss_bytes: Some(0),
+            metrics_status: MetricsStatus::Verified,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -75,6 +129,7 @@ pub struct OwnPaneInfo {
     pub window_id: Option<String>,
     pub layer_id: Option<String>,
     pub layer_kind: Option<String>,
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -86,19 +141,28 @@ pub struct MonitorSnapshot {
     pub system_total_memory_bytes: u64,
     pub rex_totals: RexTotals,
     pub sessions: Vec<SessionMetrics>,
+    pub tabs: Vec<TabMetrics>,
     pub panes: Vec<PaneMetrics>,
     pub own_pane: Option<OwnPaneInfo>,
+    pub warnings: Vec<String>,
+    pub partial_discovery: bool,
 }
 
-#[derive(Debug, Clone)]
-struct TrackedRoot {
-    pid: u32,
-    start_time: u64,
+#[derive(Debug, Default)]
+struct BlockPidState {
+    verified: HashMap<u32, u64>,
+    invalidated: HashSet<u32>,
+}
+
+enum RootResolution {
+    Resolved(u32),
+    Exited,
+    Unavailable(String),
 }
 
 #[derive(Debug, Default)]
 pub struct PidIdentityTracker {
-    tracked: HashMap<String, TrackedRoot>,
+    states: HashMap<String, BlockPidState>,
 }
 
 impl PidIdentityTracker {
@@ -106,86 +170,133 @@ impl PidIdentityTracker {
         Self::default()
     }
 
-    fn validate_candidate(
-        &self,
-        block_id: &str,
+    fn evaluate_candidate(
+        state: &mut BlockPidState,
         info: &RexProcessInfo,
         record: &ProcessRecord,
-    ) -> bool {
-        if let Some(prev) = self.tracked.get(block_id) {
-            if prev.pid == info.pid && prev.start_time != record.start_time {
-                // Same PID number restarted at a different time: reject PID reuse.
-                return false;
+    ) -> Result<u32, String> {
+        if state.invalidated.contains(&info.pid) {
+            return Err(format!("PID {} rejected as reused", info.pid));
+        }
+        if let Some(&prev_start) = state.verified.get(&info.pid) {
+            if prev_start != record.start_time {
+                state.verified.remove(&info.pid);
+                state.invalidated.insert(info.pid);
+                return Err(format!("PID {} reused (start time changed)", info.pid));
             }
         }
-        names_match(info, &record.name)
+        if !names_match(info, &record.name) {
+            state.verified.remove(&info.pid);
+            state.invalidated.insert(info.pid);
+            return Err(format!(
+                "PID {} name mismatch (expected {}, got {})",
+                info.pid, info.name, record.name
+            ));
+        }
+        state.verified.insert(info.pid, record.start_time);
+        Ok(record.pid)
     }
 
-    fn resolve_root(&mut self, block: &RexBlock, table: &ProcessTable<'_>) -> Option<u32> {
-        let proc_meta = block.process.as_ref()?;
-        if proc_meta.last_exit.is_some() {
-            self.tracked.remove(&block.block_id);
-            return None;
+    fn resolve_root(&mut self, block: &RexBlock, table: &ProcessTable<'_>) -> RootResolution {
+        let Some(proc_meta) = block.process.as_ref() else {
+            // Preserve existing identity state across transient RPC failures.
+            let reason = block
+                .process_error
+                .clone()
+                .unwrap_or_else(|| "process metadata unavailable".to_string());
+            return RootResolution::Unavailable(reason);
+        };
+
+        let mut reported_pids = HashSet::new();
+        if let Some(child) = proc_meta.child.as_ref() {
+            reported_pids.insert(child.pid);
         }
+        for anc in &proc_meta.ancestors {
+            reported_pids.insert(anc.pid);
+        }
+        if let Some(fg) = proc_meta.foreground.as_ref() {
+            reported_pids.insert(fg.pid);
+        }
+
+        let state = self.states.entry(block.block_id.clone()).or_default();
+
+        if proc_meta.last_exit.is_some() {
+            state.verified.clear();
+            state.invalidated.extend(reported_pids);
+            return RootResolution::Exited;
+        }
+
+        // Only forget verified/invalidated identities once Rex stops reporting that PID,
+        // so a rejected reused PID stays rejected across consecutive refreshes.
+        state.verified.retain(|pid, _| reported_pids.contains(pid));
+        state.invalidated.retain(|pid| reported_pids.contains(pid));
+
+        let mut last_reason: Option<String> = None;
 
         // Primary root: terminal's direct child process (e.g. login or shell).
         if let Some(child) = proc_meta.child.as_ref() {
+            if state.invalidated.contains(&child.pid) {
+                return RootResolution::Unavailable(format!(
+                    "PID {} rejected as reused",
+                    child.pid
+                ));
+            }
             if let Some(record) = table.get(child.pid) {
-                return if self.validate_candidate(&block.block_id, child, record) {
-                    self.tracked.insert(
-                        block.block_id.clone(),
-                        TrackedRoot {
-                            pid: record.pid,
-                            start_time: record.start_time,
-                        },
-                    );
-                    Some(record.pid)
-                } else {
-                    self.tracked.remove(&block.block_id);
-                    None
+                return match Self::evaluate_candidate(state, child, record) {
+                    Ok(pid) => RootResolution::Resolved(pid),
+                    Err(reason) => RootResolution::Unavailable(reason),
                 };
             }
+            if state.verified.remove(&child.pid).is_some() {
+                state.invalidated.insert(child.pid);
+                return RootResolution::Unavailable(format!(
+                    "root PID {} exited or disappeared",
+                    child.pid
+                ));
+            }
+            last_reason = Some(format!("root PID {} not found in OS table", child.pid));
         }
 
         // Fallback when `child` is absent from sysinfo (e.g. macOS root-owned
         // `/usr/bin/login` unreadable by unprivileged user): pick the oldest
         // validated Rex-reported ancestor, then foreground process.
         for ancestor in proc_meta.ancestors.iter().rev() {
+            if state.invalidated.contains(&ancestor.pid) {
+                last_reason = Some(format!("PID {} rejected as reused", ancestor.pid));
+                continue;
+            }
             if let Some(record) = table.get(ancestor.pid) {
-                if self.validate_candidate(&block.block_id, ancestor, record) {
-                    self.tracked.insert(
-                        block.block_id.clone(),
-                        TrackedRoot {
-                            pid: record.pid,
-                            start_time: record.start_time,
-                        },
-                    );
-                    return Some(record.pid);
+                match Self::evaluate_candidate(state, ancestor, record) {
+                    Ok(pid) => return RootResolution::Resolved(pid),
+                    Err(reason) => last_reason = Some(reason),
                 }
+            } else if state.verified.remove(&ancestor.pid).is_some() {
+                state.invalidated.insert(ancestor.pid);
+                last_reason = Some(format!("ancestor PID {} disappeared", ancestor.pid));
             }
         }
 
         if let Some(fg) = proc_meta.foreground.as_ref() {
-            if let Some(record) = table.get(fg.pid) {
-                if self.validate_candidate(&block.block_id, fg, record) {
-                    self.tracked.insert(
-                        block.block_id.clone(),
-                        TrackedRoot {
-                            pid: record.pid,
-                            start_time: record.start_time,
-                        },
-                    );
-                    return Some(record.pid);
+            if state.invalidated.contains(&fg.pid) {
+                last_reason = Some(format!("PID {} rejected as reused", fg.pid));
+            } else if let Some(record) = table.get(fg.pid) {
+                match Self::evaluate_candidate(state, fg, record) {
+                    Ok(pid) => return RootResolution::Resolved(pid),
+                    Err(reason) => last_reason = Some(reason),
                 }
+            } else if state.verified.remove(&fg.pid).is_some() {
+                state.invalidated.insert(fg.pid);
+                last_reason = Some(format!("foreground PID {} disappeared", fg.pid));
             }
         }
 
-        self.tracked.remove(&block.block_id);
-        None
+        RootResolution::Unavailable(
+            last_reason.unwrap_or_else(|| "no root process reported by Rex".to_string()),
+        )
     }
 
     fn retain_blocks(&mut self, live_blocks: &HashSet<&str>) {
-        self.tracked
+        self.states
             .retain(|block_id, _| live_blocks.contains(block_id.as_str()));
     }
 }
@@ -194,9 +305,17 @@ struct PaneCandidate<'a> {
     session_id: &'a str,
     session_label: String,
     block: &'a RexBlock,
-    root_pid: Option<u32>,
+    resolution: RootResolution,
     reachable: HashMap<u32, usize>,
     foreground_pid: Option<u32>,
+}
+
+struct SessionOrderEntry<'a> {
+    session_id: &'a str,
+    label: String,
+    active_window_id: Option<String>,
+    partial: bool,
+    windows: &'a [crate::rex::RexWindow],
 }
 
 pub fn aggregate(
@@ -210,7 +329,7 @@ pub fn aggregate(
     let excluded_pids = table.subtree_pids(self_pid);
 
     let Some(rex) = rex_snapshot else {
-        tracker.tracked.clear();
+        tracker.states.clear();
         return MonitorSnapshot {
             host_name: system.host_name.clone(),
             logical_cores: system.logical_cores,
@@ -224,15 +343,17 @@ pub fn aggregate(
     let mut own_pane: Option<OwnPaneInfo> = None;
     let mut live_block_ids: HashSet<&str> = HashSet::new();
     let mut candidates: Vec<PaneCandidate<'_>> = Vec::new();
-    let mut session_order: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut session_order: Vec<SessionOrderEntry<'_>> = Vec::new();
 
     for session in &rex.sessions {
         let session_label = format_session_label(&session.label, &session.session_id);
-        session_order.push((
-            session.session_id.clone(),
-            session_label.clone(),
-            session.active_window_id.clone(),
-        ));
+        session_order.push(SessionOrderEntry {
+            session_id: session.session_id.as_str(),
+            label: session_label.clone(),
+            active_window_id: session.active_window_id.clone(),
+            partial: session.partial,
+            windows: &session.windows,
+        });
 
         for block in &session.blocks {
             if !block.is_local || block.creator_name != "com.superlogical.terminal" {
@@ -245,15 +366,18 @@ pub fn aggregate(
                     window_id: block.window_id.clone(),
                     layer_id: block.layer_id.clone(),
                     layer_kind: block.layer_kind.clone(),
+                    owner: block.owner.clone(),
                 });
                 continue;
             }
 
             live_block_ids.insert(block.block_id.as_str());
-            let root_pid = tracker.resolve_root(block, &table);
-            let reachable = match root_pid {
-                Some(root) => table.reachable_with_depth(&[root], &excluded_pids),
-                None => HashMap::new(),
+            let resolution = tracker.resolve_root(block, &table);
+            let reachable = match resolution {
+                RootResolution::Resolved(root) => {
+                    table.reachable_with_depth(&[root], &excluded_pids)
+                }
+                RootResolution::Exited | RootResolution::Unavailable(_) => HashMap::new(),
             };
             let foreground_pid = block
                 .process
@@ -270,7 +394,7 @@ pub fn aggregate(
                 session_id: &session.session_id,
                 session_label: session_label.clone(),
                 block,
-                root_pid,
+                resolution,
                 reachable,
                 foreground_pid,
             });
@@ -313,49 +437,86 @@ pub fn aggregate(
             .remove(cand.block.block_id.as_str())
             .unwrap_or_default();
 
-        let mut cpu_sum = 0.0f32;
-        let mut rss_sum = 0u64;
-        for &pid in &owned {
-            if let Some(rec) = table.get(pid) {
-                cpu_sum += rec.cpu_percent;
-                rss_sum = rss_sum.saturating_add(rec.rss_bytes);
-            }
-        }
-
-        let tree = match cand.root_pid {
-            Some(root) if owned.contains(&root) => build_process_node(
-                root,
-                &table,
-                &owned,
-                cand.foreground_pid,
-                &mut HashSet::new(),
-            )
-            .into_iter()
-            .collect(),
-            _ => Vec::new(),
-        };
-
-        let is_exited = cand
-            .block
-            .process
-            .as_ref()
-            .and_then(|p| p.last_exit.as_ref())
-            .is_some();
         let is_detached = cand.block.placement == "detached";
-
-        let status = if is_exited {
-            PaneStatus::Exited
-        } else if is_detached {
-            PaneStatus::Detached
-        } else if !owned.is_empty() {
-            PaneStatus::Running
-        } else {
-            PaneStatus::Idle
-        };
+        let (status, metrics_status, attribution_note, root_pid, cpu_opt, rss_opt, procs_opt, tree) =
+            match cand.resolution {
+                RootResolution::Exited => (
+                    PaneStatus::Exited,
+                    MetricsStatus::Verified,
+                    None,
+                    None,
+                    Some(0.0),
+                    Some(0),
+                    Some(0),
+                    Vec::new(),
+                ),
+                RootResolution::Unavailable(reason) => (
+                    PaneStatus::Unavailable,
+                    MetricsStatus::Unavailable,
+                    Some(reason),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                ),
+                RootResolution::Resolved(root) => {
+                    if owned.is_empty() {
+                        (
+                            PaneStatus::Unavailable,
+                            MetricsStatus::Unavailable,
+                            Some("process subtree excluded or owned by another pane".to_string()),
+                            Some(root),
+                            None,
+                            None,
+                            None,
+                            Vec::new(),
+                        )
+                    } else {
+                        let mut cpu_sum = 0.0f32;
+                        let mut rss_sum = 0u64;
+                        for &pid in &owned {
+                            if let Some(rec) = table.get(pid) {
+                                cpu_sum += rec.cpu_percent;
+                                rss_sum = rss_sum.saturating_add(rec.rss_bytes);
+                            }
+                        }
+                        let tree = if owned.contains(&root) {
+                            build_process_node(
+                                root,
+                                &table,
+                                &owned,
+                                cand.foreground_pid,
+                                &mut HashSet::new(),
+                            )
+                            .into_iter()
+                            .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (
+                            PaneStatus::Running,
+                            MetricsStatus::Verified,
+                            None,
+                            Some(root),
+                            Some(cpu_sum),
+                            Some(rss_sum),
+                            Some(owned.len()),
+                            tree,
+                        )
+                    }
+                }
+            };
 
         let foreground_process =
             resolve_foreground_label(cand.block, &owned, &table, status, cand.foreground_pid);
         let label = format_pane_label(cand.block);
+        let tab_label = format_tab_label(
+            &cand.block.window_label,
+            cand.block.window_index,
+            cand.block.window_id.as_deref(),
+            is_detached,
+        );
 
         let pane = PaneMetrics {
             block_id: cand.block.block_id.clone(),
@@ -363,16 +524,21 @@ pub fn aggregate(
             session_label: cand.session_label,
             window_id: cand.block.window_id.clone(),
             window_label: cand.block.window_label.clone(),
+            tab_label,
             window_index: cand.block.window_index,
             layer_kind: cand.block.layer_kind.clone(),
+            owner: cand.block.owner.clone(),
             label,
             foreground_process,
             status,
+            is_detached,
             is_focused: cand.block.is_focused && cand.block.is_active_window,
-            cpu_percent: cpu_sum,
-            rss_bytes: rss_sum,
-            process_count: owned.len(),
-            root_pid: cand.root_pid,
+            metrics_status,
+            attribution_note,
+            cpu_percent: cpu_opt,
+            rss_bytes: rss_opt,
+            process_count: procs_opt,
+            root_pid,
             tree,
         };
 
@@ -384,49 +550,50 @@ pub fn aggregate(
     }
 
     let mut sessions = Vec::with_capacity(session_order.len());
-    let mut total_panes = 0usize;
-    let mut total_procs = 0usize;
-    let mut total_cpu = 0.0f32;
-    let mut total_rss = 0u64;
+    let mut tabs = Vec::new();
+    let mut total_unavailable_panes = 0usize;
 
-    for (session_id, label, active_window_id) in session_order {
+    for entry in session_order {
         let panes = panes_by_session
-            .remove(session_id.as_str())
+            .remove(entry.session_id)
             .unwrap_or_default();
-        let pane_count = panes.len();
-        let process_count: usize = panes.iter().map(|p| p.process_count).sum();
-        let cpu_percent: f32 = panes.iter().map(|p| p.cpu_percent).sum();
-        let rss_bytes: u64 = panes
-            .iter()
-            .fold(0u64, |acc, p| acc.saturating_add(p.rss_bytes));
+        let session_tabs = build_session_tabs(
+            entry.session_id,
+            &entry.label,
+            entry.windows,
+            entry.active_window_id.as_deref(),
+            &panes,
+            own_pane.as_ref(),
+        );
+        let tab_count = session_tabs.len();
+        tabs.extend(session_tabs);
 
-        let top_process = panes
-            .iter()
-            .max_by(|a, b| {
-                a.cpu_percent
-                    .total_cmp(&b.cpu_percent)
-                    .then_with(|| a.rss_bytes.cmp(&b.rss_bytes))
-            })
-            .map(|p| p.foreground_process.clone())
-            .unwrap_or_else(|| "—".to_string());
+        let agg = summarize_panes(&panes);
+        total_unavailable_panes += agg.unavailable_pane_count;
 
-        total_panes += pane_count;
-        total_procs += process_count;
-        total_cpu += cpu_percent;
-        total_rss = total_rss.saturating_add(rss_bytes);
+        let top_process = pick_top_process(&panes);
 
         sessions.push(SessionMetrics {
-            session_id,
-            label,
-            active_window_id,
-            pane_count,
-            process_count,
-            cpu_percent,
-            rss_bytes,
+            session_id: entry.session_id.to_string(),
+            label: entry.label,
+            active_window_id: entry.active_window_id,
+            partial: entry.partial,
+            tab_count,
+            pane_count: panes.len(),
+            unavailable_pane_count: agg.unavailable_pane_count,
+            process_count: agg.process_count,
+            cpu_percent: agg.cpu_percent,
+            rss_bytes: agg.rss_bytes,
+            metrics_status: agg.metrics_status,
             top_process,
             panes,
         });
     }
+
+    let total_agg = summarize_panes(&all_panes);
+    let partial_discovery = !rex.warnings.is_empty()
+        || rex.sessions.iter().any(|s| s.partial)
+        || total_unavailable_panes > 0;
 
     MonitorSnapshot {
         host_name: system.host_name.clone(),
@@ -436,15 +603,258 @@ pub fn aggregate(
         system_total_memory_bytes: system.total_memory_bytes,
         rex_totals: RexTotals {
             session_count: sessions.len(),
-            pane_count: total_panes,
-            process_count: total_procs,
-            cpu_percent: total_cpu,
-            rss_bytes: total_rss,
+            tab_count: tabs.len(),
+            pane_count: all_panes.len(),
+            unavailable_pane_count: total_agg.unavailable_pane_count,
+            process_count: total_agg.process_count,
+            cpu_percent: total_agg.cpu_percent,
+            rss_bytes: total_agg.rss_bytes,
+            metrics_status: total_agg.metrics_status,
         },
         sessions,
+        tabs,
         panes: all_panes,
         own_pane,
+        warnings: rex.warnings.clone(),
+        partial_discovery,
     }
+}
+
+struct AggregateSummary {
+    unavailable_pane_count: usize,
+    process_count: Option<usize>,
+    cpu_percent: Option<f32>,
+    rss_bytes: Option<u64>,
+    metrics_status: MetricsStatus,
+}
+
+fn summarize_panes(panes: &[PaneMetrics]) -> AggregateSummary {
+    if panes.is_empty() {
+        return AggregateSummary {
+            unavailable_pane_count: 0,
+            process_count: Some(0),
+            cpu_percent: Some(0.0),
+            rss_bytes: Some(0),
+            metrics_status: MetricsStatus::Verified,
+        };
+    }
+
+    let mut unavailable = 0usize;
+    let mut cpu_sum = 0.0f32;
+    let mut rss_sum = 0u64;
+    let mut proc_sum = 0usize;
+
+    for p in panes {
+        if p.metrics_status == MetricsStatus::Unavailable {
+            unavailable += 1;
+            continue;
+        }
+        if let Some(c) = p.cpu_percent {
+            cpu_sum += c;
+        }
+        if let Some(r) = p.rss_bytes {
+            rss_sum = rss_sum.saturating_add(r);
+        }
+        if let Some(n) = p.process_count {
+            proc_sum += n;
+        }
+    }
+
+    if unavailable == panes.len() {
+        AggregateSummary {
+            unavailable_pane_count: unavailable,
+            process_count: None,
+            cpu_percent: None,
+            rss_bytes: None,
+            metrics_status: MetricsStatus::Unavailable,
+        }
+    } else if unavailable > 0 {
+        AggregateSummary {
+            unavailable_pane_count: unavailable,
+            process_count: Some(proc_sum),
+            cpu_percent: Some(cpu_sum),
+            rss_bytes: Some(rss_sum),
+            metrics_status: MetricsStatus::Partial,
+        }
+    } else {
+        AggregateSummary {
+            unavailable_pane_count: 0,
+            process_count: Some(proc_sum),
+            cpu_percent: Some(cpu_sum),
+            rss_bytes: Some(rss_sum),
+            metrics_status: MetricsStatus::Verified,
+        }
+    }
+}
+
+fn pick_top_process(panes: &[PaneMetrics]) -> String {
+    panes
+        .iter()
+        .max_by(|a, b| {
+            let a_avail = a.metrics_status != MetricsStatus::Unavailable;
+            let b_avail = b.metrics_status != MetricsStatus::Unavailable;
+            a_avail
+                .cmp(&b_avail)
+                .then_with(|| {
+                    a.cpu_percent
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.cpu_percent.unwrap_or(0.0))
+                })
+                .then_with(|| a.rss_bytes.unwrap_or(0).cmp(&b.rss_bytes.unwrap_or(0)))
+        })
+        .map(|p| p.foreground_process.clone())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn build_session_tabs(
+    session_id: &str,
+    session_label: &str,
+    windows: &[crate::rex::RexWindow],
+    active_window_id: Option<&str>,
+    panes: &[PaneMetrics],
+    own_pane: Option<&OwnPaneInfo>,
+) -> Vec<TabMetrics> {
+    let mut panes_by_window: HashMap<&str, Vec<PaneMetrics>> = HashMap::new();
+    let mut detached_panes: Vec<PaneMetrics> = Vec::new();
+    let mut unplaced_panes: Vec<PaneMetrics> = Vec::new();
+
+    for pane in panes {
+        if pane.is_detached {
+            detached_panes.push(pane.clone());
+        } else if let Some(wid) = pane.window_id.as_deref() {
+            panes_by_window.entry(wid).or_default().push(pane.clone());
+        } else {
+            unplaced_panes.push(pane.clone());
+        }
+    }
+
+    let own_window_in_session = own_pane
+        .filter(|o| o.session_id == session_id)
+        .and_then(|o| o.window_id.as_deref());
+
+    let mut seen_windows: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    for win in windows {
+        seen_windows.insert(win.window_id.clone());
+        let win_panes = panes_by_window
+            .remove(win.window_id.as_str())
+            .unwrap_or_default();
+        // Omit a tab whose only block was the excluded monitor pane itself.
+        if win_panes.is_empty() && own_window_in_session == Some(win.window_id.as_str()) {
+            continue;
+        }
+        let agg = summarize_panes(&win_panes);
+        let top_process = pick_top_process(&win_panes);
+        let label = format_tab_label(
+            &win.label,
+            if win.index > 0 { Some(win.index) } else { None },
+            Some(&win.window_id),
+            false,
+        );
+        out.push(TabMetrics {
+            tab_key: win.window_id.clone(),
+            session_id: session_id.to_string(),
+            session_label: session_label.to_string(),
+            window_id: Some(win.window_id.clone()),
+            window_index: if win.index > 0 { Some(win.index) } else { None },
+            label,
+            is_active: win.is_active || active_window_id == Some(win.window_id.as_str()),
+            is_detached_group: false,
+            pane_count: win_panes.len(),
+            unavailable_pane_count: agg.unavailable_pane_count,
+            process_count: agg.process_count,
+            cpu_percent: agg.cpu_percent,
+            rss_bytes: agg.rss_bytes,
+            metrics_status: agg.metrics_status,
+            top_process,
+            panes: win_panes,
+        });
+    }
+
+    // Preserve windows discovered only via blocks (e.g., when session.view failed).
+    let mut extra_wids: Vec<&str> = panes_by_window.keys().copied().collect();
+    extra_wids.sort_unstable();
+    for wid in extra_wids {
+        if seen_windows.contains(wid) {
+            continue;
+        }
+        let win_panes = panes_by_window.remove(wid).unwrap_or_default();
+        let agg = summarize_panes(&win_panes);
+        let top_process = pick_top_process(&win_panes);
+        let win_index = win_panes.first().and_then(|p| p.window_index);
+        let win_label = win_panes
+            .first()
+            .map(|p| p.window_label.as_str())
+            .unwrap_or("");
+        let label = format_tab_label(win_label, win_index, Some(wid), false);
+        out.push(TabMetrics {
+            tab_key: wid.to_string(),
+            session_id: session_id.to_string(),
+            session_label: session_label.to_string(),
+            window_id: Some(wid.to_string()),
+            window_index: win_index,
+            label,
+            is_active: active_window_id == Some(wid),
+            is_detached_group: false,
+            pane_count: win_panes.len(),
+            unavailable_pane_count: agg.unavailable_pane_count,
+            process_count: agg.process_count,
+            cpu_percent: agg.cpu_percent,
+            rss_bytes: agg.rss_bytes,
+            metrics_status: agg.metrics_status,
+            top_process,
+            panes: win_panes,
+        });
+    }
+
+    if !detached_panes.is_empty() {
+        let agg = summarize_panes(&detached_panes);
+        let top_process = pick_top_process(&detached_panes);
+        out.push(TabMetrics {
+            tab_key: format!("detached:{session_id}"),
+            session_id: session_id.to_string(),
+            session_label: session_label.to_string(),
+            window_id: None,
+            window_index: None,
+            label: "(detached)".to_string(),
+            is_active: false,
+            is_detached_group: true,
+            pane_count: detached_panes.len(),
+            unavailable_pane_count: agg.unavailable_pane_count,
+            process_count: agg.process_count,
+            cpu_percent: agg.cpu_percent,
+            rss_bytes: agg.rss_bytes,
+            metrics_status: agg.metrics_status,
+            top_process,
+            panes: detached_panes,
+        });
+    }
+
+    if !unplaced_panes.is_empty() {
+        let agg = summarize_panes(&unplaced_panes);
+        let top_process = pick_top_process(&unplaced_panes);
+        out.push(TabMetrics {
+            tab_key: format!("unplaced:{session_id}"),
+            session_id: session_id.to_string(),
+            session_label: session_label.to_string(),
+            window_id: None,
+            window_index: None,
+            label: "(no tab)".to_string(),
+            is_active: false,
+            is_detached_group: false,
+            pane_count: unplaced_panes.len(),
+            unavailable_pane_count: agg.unavailable_pane_count,
+            process_count: agg.process_count,
+            cpu_percent: agg.cpu_percent,
+            rss_bytes: agg.rss_bytes,
+            metrics_status: agg.metrics_status,
+            top_process,
+            panes: unplaced_panes,
+        });
+    }
+
+    out
 }
 
 fn build_process_node(
@@ -527,7 +937,7 @@ fn names_match(info: &RexProcessInfo, os_name: &str) -> bool {
         .any(|cand| cand == live_base || cand == &live)
 }
 
-fn short_id(id: &str) -> &str {
+pub fn short_id(id: &str) -> &str {
     let raw = id.split(':').next_back().unwrap_or(id);
     if raw.len() > 6 {
         &raw[raw.len() - 6..]
@@ -542,6 +952,28 @@ fn format_session_label(label: &str, session_id: &str) -> String {
         trimmed.to_string()
     } else {
         format!("…{}", short_id(session_id))
+    }
+}
+
+pub fn format_tab_label(
+    window_label: &str,
+    window_index: Option<usize>,
+    window_id: Option<&str>,
+    is_detached: bool,
+) -> String {
+    if is_detached {
+        return "(detached)".to_string();
+    }
+    let trimmed = window_label.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let clean_wid = window_id.filter(|s| !s.is_empty());
+    match (window_index, clean_wid) {
+        (Some(idx), Some(wid)) => format!("Tab {idx} (…{})", short_id(wid)),
+        (Some(idx), None) => format!("Tab {idx}"),
+        (None, Some(wid)) => format!("Tab …{}", short_id(wid)),
+        (None, None) => "(no tab)".to_string(),
     }
 }
 
@@ -575,8 +1007,10 @@ fn resolve_foreground_label(
     status: PaneStatus,
     validated_fg_pid: Option<u32>,
 ) -> String {
-    if status == PaneStatus::Exited {
-        return "(exited)".to_string();
+    match status {
+        PaneStatus::Exited => return "(exited)".to_string(),
+        PaneStatus::Unavailable => return "(unavailable)".to_string(),
+        PaneStatus::Running => {}
     }
 
     if let Some(fg_info) = block.process.as_ref().and_then(|p| p.foreground.as_ref()) {
@@ -622,7 +1056,7 @@ fn format_rex_process_name(info: &RexProcessInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rex::{RexExitInfo, RexSession, RexTerminalProcess};
+    use crate::rex::{RexExitInfo, RexSession, RexTerminalProcess, RexWindow};
 
     fn sys_proc(
         pid: u32,
@@ -721,13 +1155,14 @@ mod tests {
 
         assert_eq!(snap.panes.len(), 1);
         let pane = &snap.panes[0];
-        assert_eq!(pane.process_count, 3);
-        assert!((pane.cpu_percent - 124.0).abs() < 0.01);
-        assert_eq!(pane.rss_bytes, 53_000);
+        assert_eq!(pane.process_count, Some(3));
+        assert!((pane.cpu_percent.unwrap() - 124.0).abs() < 0.01);
+        assert_eq!(pane.rss_bytes, Some(53_000));
+        assert_eq!(pane.metrics_status, MetricsStatus::Verified);
         assert_eq!(pane.foreground_process, "python3 server.py");
         assert_eq!(pane.tree.len(), 1);
         assert!(pane.tree[0].children[0].children[0].is_foreground);
-        assert_eq!(snap.rex_totals.process_count, 3);
+        assert_eq!(snap.rex_totals.process_count, Some(3));
     }
 
     #[test]
@@ -758,18 +1193,18 @@ mod tests {
         let outer = snap.panes.iter().find(|p| p.block_id == "block:a").unwrap();
         let inner = snap.panes.iter().find(|p| p.block_id == "block:b").unwrap();
 
-        assert_eq!(outer.process_count, 1);
-        assert_eq!(outer.rss_bytes, 100);
+        assert_eq!(outer.process_count, Some(1));
+        assert_eq!(outer.rss_bytes, Some(100));
         assert_eq!(outer.tree[0].children.len(), 0);
-        assert_eq!(inner.process_count, 2);
-        assert_eq!(inner.rss_bytes, 5200);
-        assert_eq!(snap.rex_totals.process_count, 3);
-        assert_eq!(snap.rex_totals.rss_bytes, 5300);
-        assert!((snap.rex_totals.cpu_percent - 83.0).abs() < 0.01);
+        assert_eq!(inner.process_count, Some(2));
+        assert_eq!(inner.rss_bytes, Some(5200));
+        assert_eq!(snap.rex_totals.process_count, Some(3));
+        assert_eq!(snap.rex_totals.rss_bytes, Some(5300));
+        assert!((snap.rex_totals.cpu_percent.unwrap() - 83.0).abs() < 0.01);
     }
 
     #[test]
-    fn rejects_pid_reuse_by_start_time_and_name_and_exit() {
+    fn rejects_pid_reuse_across_consecutive_refreshes_and_exit() {
         let mut tracker = PidIdentityTracker::new();
         let rex = RexSnapshot {
             host_id: "h1".to_string(),
@@ -782,24 +1217,70 @@ mod tests {
             ..RexSnapshot::default()
         };
 
-        // Initial valid sample establishes (pid=100, start_time=10).
+        // Refresh 1: valid (pid=100, start_time=10).
         let sys1 = sys_snapshot(vec![sys_proc(100, Some(1), "zsh", 10, 1.0, 1000)]);
         let snap1 = aggregate(Some(&rex), &sys1, None, 999, &mut tracker);
-        assert_eq!(snap1.panes[0].process_count, 1);
+        assert_eq!(snap1.panes[0].process_count, Some(1));
+        assert_eq!(snap1.panes[0].status, PaneStatus::Running);
 
-        // Same PID, same name, different start_time => reused PID rejected.
+        // Refresh 2: same PID, same name, different start_time => rejected & invalidated.
         let sys2 = sys_snapshot(vec![sys_proc(100, Some(1), "zsh", 999, 50.0, 99999)]);
         let snap2 = aggregate(Some(&rex), &sys2, None, 999, &mut tracker);
-        assert_eq!(snap2.panes[0].process_count, 0);
-        assert_eq!(snap2.panes[0].status, PaneStatus::Idle);
+        assert_eq!(snap2.panes[0].status, PaneStatus::Unavailable);
+        assert_eq!(snap2.panes[0].metrics_status, MetricsStatus::Unavailable);
+        assert_eq!(snap2.panes[0].process_count, None);
+        assert_eq!(snap2.panes[0].cpu_percent, None);
+        assert_eq!(snap2.panes[0].rss_bytes, None);
+        assert_eq!(snap2.panes[0].foreground_process, "(unavailable)");
 
-        // Fresh tracker with different executable name => rejected immediately.
+        // Refresh 3 & 4: unchanged Rex metadata => MUST stay rejected, never re-accepted.
+        let snap3 = aggregate(Some(&rex), &sys2, None, 999, &mut tracker);
+        assert_eq!(snap3.panes[0].status, PaneStatus::Unavailable);
+        assert_eq!(snap3.panes[0].process_count, None);
+        let snap4 = aggregate(Some(&rex), &sys1, None, 999, &mut tracker);
+        assert_eq!(snap4.panes[0].status, PaneStatus::Unavailable);
+        assert_eq!(snap4.panes[0].process_count, None);
+
+        // Refresh 5: once Rex reports a brand-new PID, tracking recovers cleanly.
+        let rex_new = RexSnapshot {
+            host_id: "h1".to_string(),
+            sessions: vec![RexSession {
+                session_id: "session:1".to_string(),
+                label: "work".to_string(),
+                blocks: vec![term_block("block:1", "sh", Some(rex_proc(200, "zsh")))],
+                ..RexSession::default()
+            }],
+            ..RexSnapshot::default()
+        };
+        let sys_new = sys_snapshot(vec![sys_proc(200, Some(1), "zsh", 1200, 0.0, 5000)]);
+        let snap5 = aggregate(Some(&rex_new), &sys_new, None, 999, &mut tracker);
+        assert_eq!(snap5.panes[0].status, PaneStatus::Running);
+        assert_eq!(snap5.panes[0].cpu_percent, Some(0.0));
+        assert_eq!(snap5.panes[0].rss_bytes, Some(5000));
+
+        // Transient disappearance followed by reused PID with same name stays rejected.
+        let mut tracker_vanish = PidIdentityTracker::new();
+        let _ = aggregate(Some(&rex), &sys1, None, 999, &mut tracker_vanish);
+        let sys_empty = sys_snapshot(vec![]);
+        let snap_gone = aggregate(Some(&rex), &sys_empty, None, 999, &mut tracker_vanish);
+        assert_eq!(snap_gone.panes[0].status, PaneStatus::Unavailable);
+        let snap_reused = aggregate(Some(&rex), &sys2, None, 999, &mut tracker_vanish);
+        assert_eq!(snap_reused.panes[0].status, PaneStatus::Unavailable);
+        assert_eq!(snap_reused.panes[0].process_count, None);
+
+        // Fresh tracker with different executable name => rejected immediately and persistently.
         let mut tracker2 = PidIdentityTracker::new();
         let sys3 = sys_snapshot(vec![sys_proc(100, Some(1), "nginx", 500, 10.0, 20000)]);
-        let snap3 = aggregate(Some(&rex), &sys3, None, 999, &mut tracker2);
-        assert_eq!(snap3.panes[0].process_count, 0);
+        assert_eq!(
+            aggregate(Some(&rex), &sys3, None, 999, &mut tracker2).panes[0].status,
+            PaneStatus::Unavailable
+        );
+        assert_eq!(
+            aggregate(Some(&rex), &sys1, None, 999, &mut tracker2).panes[0].status,
+            PaneStatus::Unavailable
+        );
 
-        // Exited terminal with last_exit set => never attributes reused PID.
+        // Exited terminal with last_exit set => verified exited (0), never attributes reused PID.
         let rex_exited = RexSnapshot {
             host_id: "h1".to_string(),
             sessions: vec![RexSession {
@@ -821,10 +1302,216 @@ mod tests {
             ..RexSnapshot::default()
         };
         let mut tracker3 = PidIdentityTracker::new();
-        let snap4 = aggregate(Some(&rex_exited), &sys1, None, 999, &mut tracker3);
-        assert_eq!(snap4.panes[0].status, PaneStatus::Exited);
-        assert_eq!(snap4.panes[0].foreground_process, "(exited)");
-        assert_eq!(snap4.panes[0].process_count, 0);
+        let snap_exit = aggregate(Some(&rex_exited), &sys1, None, 999, &mut tracker3);
+        assert_eq!(snap_exit.panes[0].status, PaneStatus::Exited);
+        assert_eq!(snap_exit.panes[0].metrics_status, MetricsStatus::Verified);
+        assert_eq!(snap_exit.panes[0].foreground_process, "(exited)");
+        assert_eq!(snap_exit.panes[0].process_count, Some(0));
+    }
+
+    #[test]
+    fn distinguishes_missing_process_metadata_from_genuinely_idle_shell() {
+        let rex = RexSnapshot {
+            host_id: "h1".to_string(),
+            warnings: vec!["terminal.process failed for block:missing: denied".to_string()],
+            sessions: vec![RexSession {
+                session_id: "session:1".to_string(),
+                label: "work".to_string(),
+                partial: true,
+                blocks: vec![
+                    RexBlock {
+                        block_id: "block:missing".to_string(),
+                        label: "broken".to_string(),
+                        creator_name: "com.superlogical.terminal".to_string(),
+                        is_local: true,
+                        placement: "placed".to_string(),
+                        window_id: Some("window:1".to_string()),
+                        process: None,
+                        process_error: Some("denied".to_string()),
+                        ..RexBlock::default()
+                    },
+                    RexBlock {
+                        window_id: Some("window:1".to_string()),
+                        ..term_block("block:idle", "shell", Some(rex_proc(200, "fish")))
+                    },
+                ],
+                ..RexSession::default()
+            }],
+            ..RexSnapshot::default()
+        };
+
+        let sys = sys_snapshot(vec![sys_proc(200, Some(1), "fish", 50, 0.0, 8_000_000)]);
+        let mut tracker = PidIdentityTracker::new();
+        let snap = aggregate(Some(&rex), &sys, None, 999, &mut tracker);
+
+        assert!(snap.partial_discovery);
+        assert_eq!(snap.warnings.len(), 1);
+        let missing = snap
+            .panes
+            .iter()
+            .find(|p| p.block_id == "block:missing")
+            .unwrap();
+        assert_eq!(missing.status, PaneStatus::Unavailable);
+        assert_eq!(missing.metrics_status, MetricsStatus::Unavailable);
+        assert_eq!(missing.cpu_percent, None);
+        assert_eq!(missing.rss_bytes, None);
+        assert_eq!(missing.process_count, None);
+        assert_eq!(missing.foreground_process, "(unavailable)");
+        assert_eq!(missing.attribution_note.as_deref(), Some("denied"));
+
+        let idle = snap
+            .panes
+            .iter()
+            .find(|p| p.block_id == "block:idle")
+            .unwrap();
+        assert_eq!(idle.status, PaneStatus::Running);
+        assert_eq!(idle.metrics_status, MetricsStatus::Verified);
+        assert_eq!(idle.cpu_percent, Some(0.0));
+        assert_eq!(idle.rss_bytes, Some(8_000_000));
+        assert_eq!(idle.process_count, Some(1));
+
+        // Session and totals reflect partial availability honestly.
+        assert_eq!(snap.sessions[0].metrics_status, MetricsStatus::Partial);
+        assert_eq!(snap.sessions[0].unavailable_pane_count, 1);
+        assert_eq!(snap.rex_totals.metrics_status, MetricsStatus::Partial);
+        assert_eq!(snap.rex_totals.rss_bytes, Some(8_000_000));
+    }
+
+    #[test]
+    fn aggregates_multiple_sessions_tabs_and_unnamed_tab_fallbacks() {
+        let rex = RexSnapshot {
+            host_id: "h1".to_string(),
+            sessions: vec![
+                RexSession {
+                    session_id: "session:s1".to_string(),
+                    label: "frontend".to_string(),
+                    active_window_id: Some("window:aaa111".to_string()),
+                    windows: vec![
+                        RexWindow {
+                            window_id: "window:aaa111".to_string(),
+                            label: "editor".to_string(),
+                            index: 1,
+                            is_active: true,
+                            ..RexWindow::default()
+                        },
+                        RexWindow {
+                            window_id: "window:bbb222".to_string(),
+                            label: "".to_string(),
+                            index: 2,
+                            is_active: false,
+                            ..RexWindow::default()
+                        },
+                    ],
+                    blocks: vec![
+                        RexBlock {
+                            window_id: Some("window:aaa111".to_string()),
+                            window_label: "editor".to_string(),
+                            window_index: Some(1),
+                            is_active_window: true,
+                            ..term_block("block:1", "left", Some(rex_proc(10, "zsh")))
+                        },
+                        RexBlock {
+                            window_id: Some("window:aaa111".to_string()),
+                            window_label: "editor".to_string(),
+                            window_index: Some(1),
+                            is_active_window: true,
+                            ..term_block("block:2", "right", Some(rex_proc(20, "node")))
+                        },
+                        RexBlock {
+                            window_id: Some("window:bbb222".to_string()),
+                            window_label: "".to_string(),
+                            window_index: Some(2),
+                            is_active_window: false,
+                            ..term_block("block:3", "tests", Some(rex_proc(30, "cargo")))
+                        },
+                    ],
+                    ..RexSession::default()
+                },
+                RexSession {
+                    session_id: "session:s2".to_string(),
+                    label: "backend".to_string(),
+                    active_window_id: Some("window:ccc333".to_string()),
+                    windows: vec![
+                        RexWindow {
+                            window_id: "window:ccc333".to_string(),
+                            label: "api".to_string(),
+                            index: 1,
+                            is_active: true,
+                            ..RexWindow::default()
+                        },
+                        RexWindow {
+                            window_id: "window:ddd444".to_string(),
+                            label: "worker".to_string(),
+                            index: 2,
+                            is_active: false,
+                            ..RexWindow::default()
+                        },
+                    ],
+                    blocks: vec![
+                        RexBlock {
+                            window_id: Some("window:ccc333".to_string()),
+                            window_label: "api".to_string(),
+                            window_index: Some(1),
+                            is_active_window: true,
+                            ..term_block("block:4", "srv", Some(rex_proc(40, "python3")))
+                        },
+                        RexBlock {
+                            window_id: Some("window:ddd444".to_string()),
+                            window_label: "worker".to_string(),
+                            window_index: Some(2),
+                            is_active_window: false,
+                            ..term_block("block:5", "jobs", Some(rex_proc(50, "ruby")))
+                        },
+                    ],
+                    ..RexSession::default()
+                },
+            ],
+            ..RexSnapshot::default()
+        };
+
+        let sys = sys_snapshot(vec![
+            sys_proc(10, Some(1), "zsh", 1, 1.0, 100),
+            sys_proc(20, Some(1), "node", 2, 10.0, 2000),
+            sys_proc(30, Some(1), "cargo", 3, 50.0, 5000),
+            sys_proc(40, Some(1), "python3", 4, 20.0, 3000),
+            sys_proc(50, Some(1), "ruby", 5, 5.0, 1000),
+        ]);
+
+        let mut tracker = PidIdentityTracker::new();
+        let snap = aggregate(Some(&rex), &sys, None, 999, &mut tracker);
+
+        assert_eq!(snap.rex_totals.session_count, 2);
+        assert_eq!(snap.rex_totals.tab_count, 4);
+        assert_eq!(snap.rex_totals.pane_count, 5);
+        assert_eq!(snap.tabs.len(), 4);
+
+        let tab1 = snap
+            .tabs
+            .iter()
+            .find(|t| t.tab_key == "window:aaa111")
+            .unwrap();
+        assert_eq!(tab1.label, "editor");
+        assert_eq!(tab1.pane_count, 2);
+        assert_eq!(tab1.rss_bytes, Some(2100));
+        assert!((tab1.cpu_percent.unwrap() - 11.0).abs() < 0.01);
+
+        let tab2 = snap
+            .tabs
+            .iter()
+            .find(|t| t.tab_key == "window:bbb222")
+            .unwrap();
+        assert_eq!(tab2.label, "Tab 2 (…bbb222)");
+        assert!(!tab2.is_active);
+        assert_eq!(tab2.rss_bytes, Some(5000));
+
+        let bg_inactive = snap
+            .tabs
+            .iter()
+            .find(|t| t.tab_key == "window:ddd444")
+            .unwrap();
+        assert_eq!(bg_inactive.session_label, "backend");
+        assert_eq!(bg_inactive.pane_count, 1);
+        assert_eq!(bg_inactive.rss_bytes, Some(1000));
     }
 
     #[test]
@@ -865,8 +1552,8 @@ mod tests {
         let mut tracker = PidIdentityTracker::new();
         let snap = aggregate(Some(&rex), &sys, None, 999, &mut tracker);
         assert_eq!(snap.panes[0].root_pid, Some(501));
-        assert_eq!(snap.panes[0].process_count, 2);
-        assert_eq!(snap.panes[0].rss_bytes, 84_000);
+        assert_eq!(snap.panes[0].process_count, Some(2));
+        assert_eq!(snap.panes[0].rss_bytes, Some(84_000));
     }
 
     #[test]
@@ -924,15 +1611,16 @@ mod tests {
             .iter()
             .find(|p| p.block_id == "block:app")
             .unwrap();
-        assert_eq!(app.process_count, 2); // 200 + 260; 250 (self) and 251 (child) excluded
-        assert_eq!(app.rss_bytes, 20_200);
+        assert_eq!(app.process_count, Some(2)); // 200 + 260; 250 (self) and 251 (child) excluded
+        assert_eq!(app.rss_bytes, Some(20_200));
 
         let det = snap
             .panes
             .iter()
             .find(|p| p.block_id == "block:det")
             .unwrap();
-        assert_eq!(det.status, PaneStatus::Detached);
-        assert_eq!(det.process_count, 1);
+        assert!(det.is_detached);
+        assert_eq!(det.status, PaneStatus::Running);
+        assert_eq!(det.process_count, Some(1));
     }
 }
