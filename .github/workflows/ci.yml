@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  check-and-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package release archive
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist/rex-resources
+          cp target/release/rex-resources dist/rex-resources/
+          cp plugin/rex-resources.lua LICENSE README.md dist/rex-resources/
+          tar -czf "dist/rex-resources-${GITHUB_REF_NAME}-macos.tar.gz" -C dist rex-resources
+
+      - name: Upload release archive artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: rex-resources-macos
+          path: dist/*.tar.gz
