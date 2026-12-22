@@ -134,6 +134,11 @@ fn run_snapshot(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+fn sync_suspended(worker: &RexWorker, sampler: &ProcessSamplerWorker, suspended: bool) {
+    worker.send(RexCommand::SetSuspended(suspended));
+    sampler.send(SamplerCommand::SetSuspended(suspended));
+}
+
 fn is_own_layer_minimized(snap: &RexSnapshot, self_block_id: Option<&str>) -> bool {
     let Some(bid) = self_block_id else {
         return false;
@@ -167,16 +172,13 @@ fn run_tui(config: Config) -> io::Result<()> {
     let mut latest_sys: Option<SystemSnapshot> = None;
     let mut topology_stale = false;
     let mut own_minimized = false;
+    let mut workers_suspended = false;
 
     // Seed host metadata immediately before first Rex/OS cycle arrives.
     app.snapshot.host_name = sampler_worker.host_name().to_string();
     app.snapshot.logical_cores = sampler_worker.logical_cores();
 
-    let mut worker = RexWorker::spawn(
-        config.rex_bin.clone(),
-        topology_interval,
-        self_block_id.clone(),
-    );
+    let mut worker = RexWorker::spawn(config.rex_bin.clone(), topology_interval);
 
     while !app.should_quit {
         let now = Instant::now();
@@ -192,7 +194,11 @@ fn run_tui(config: Config) -> io::Result<()> {
                     topology_stale = false;
                     latest_rex = Some(snap);
                     app.set_rex_state(RexState::Connected);
-                    sampler_worker.send(SamplerCommand::SetSuspended(app.paused || own_minimized));
+                    let next_suspended = app.paused || own_minimized;
+                    if next_suspended != workers_suspended {
+                        workers_suspended = next_suspended;
+                        sync_suspended(&worker, &sampler_worker, workers_suspended);
+                    }
                     if !app.paused {
                         if !own_minimized {
                             if latest_sys.is_some() {
@@ -265,50 +271,69 @@ fn run_tui(config: Config) -> io::Result<()> {
 
         if event::poll(wait)? {
             match event::read()? {
-                Event::Key(key) => match app.handle_key(key) {
-                    AppAction::Quit => break,
-                    AppAction::SetPaused(paused) => {
-                        worker.send(RexCommand::SetPaused(paused));
-                        sampler_worker.send(SamplerCommand::SetSuspended(paused || own_minimized));
-                        if !paused && !own_minimized {
-                            worker.send(RexCommand::RefreshNow);
-                            sampler_worker.send(SamplerCommand::SampleNow);
+                Event::Key(key) => {
+                    if !app.paused && own_minimized {
+                        own_minimized = false;
+                        workers_suspended = false;
+                        sync_suspended(&worker, &sampler_worker, false);
+                    }
+                    match app.handle_key(key) {
+                        AppAction::Quit => break,
+                        AppAction::SetPaused(paused) => {
+                            let next_suspended = paused || own_minimized;
+                            if next_suspended != workers_suspended {
+                                workers_suspended = next_suspended;
+                                sync_suspended(&worker, &sampler_worker, workers_suspended);
+                            }
                         }
+                        AppAction::Jump(target) => {
+                            let own = app.snapshot.own_pane.as_ref();
+                            worker.send(RexCommand::Jump(Box::new(JumpRequest {
+                                target_session_id: target.session_id,
+                                target_window_id: target.window_id,
+                                target_block_id: target.block_id,
+                                target_owner_client_id: target.owner_client_id,
+                                own_session_id: own.map(|o| o.session_id.clone()),
+                                own_window_id: own.and_then(|o| o.window_id.clone()),
+                                own_block_id: own.map(|o| o.block_id.clone()),
+                                own_layer_id: own.and_then(|o| o.layer_id.clone()),
+                                own_layer_kind: own.and_then(|o| o.layer_kind.clone()),
+                                own_owner_client_id: own.and_then(|o| o.owner.clone()),
+                                preferred_client_id: preferred_client_id.clone(),
+                                ranked_client_ids: Vec::new(),
+                            })));
+                        }
+                        AppAction::None => {}
                     }
-                    AppAction::Jump(target) => {
-                        let own = app.snapshot.own_pane.as_ref();
-                        worker.send(RexCommand::Jump(Box::new(JumpRequest {
-                            target_session_id: target.session_id,
-                            target_window_id: target.window_id,
-                            target_block_id: target.block_id,
-                            target_owner_client_id: target.owner_client_id,
-                            own_session_id: own.map(|o| o.session_id.clone()),
-                            own_window_id: own.and_then(|o| o.window_id.clone()),
-                            own_block_id: own.map(|o| o.block_id.clone()),
-                            own_layer_id: own.and_then(|o| o.layer_id.clone()),
-                            own_layer_kind: own.and_then(|o| o.layer_kind.clone()),
-                            own_owner_client_id: own.and_then(|o| o.owner.clone()),
-                            preferred_client_id: preferred_client_id.clone(),
-                            ranked_client_ids: Vec::new(),
-                        })));
-                    }
-                    AppAction::None => {}
-                },
+                }
                 Event::Mouse(mouse) => {
+                    if !app.paused && own_minimized {
+                        own_minimized = false;
+                        workers_suspended = false;
+                        sync_suspended(&worker, &sampler_worker, false);
+                    }
                     let _ = app.handle_mouse(mouse);
                 }
+                Event::FocusLost => {
+                    // Poll once immediately so minimizing suspends both workers right away;
+                    // if the pane is merely unfocused while still visible, monitoring continues.
+                    if !app.paused && !own_minimized && self_block_id.is_some() {
+                        worker.send(RexCommand::RefreshNow);
+                    }
+                }
                 Event::FocusGained => {
-                    if !app.paused {
-                        let was_minimized = own_minimized;
+                    if !app.paused && own_minimized {
                         own_minimized = false;
-                        sampler_worker.send(SamplerCommand::SetSuspended(false));
-                        sampler_worker.send(SamplerCommand::SampleNow);
-                        if was_minimized {
-                            worker.send(RexCommand::RefreshNow);
-                        }
+                        workers_suspended = false;
+                        sync_suspended(&worker, &sampler_worker, false);
                     }
                 }
                 Event::Resize(_, _) => {
+                    if !app.paused && own_minimized {
+                        own_minimized = false;
+                        workers_suspended = false;
+                        sync_suspended(&worker, &sampler_worker, false);
+                    }
                     app.dirty = true;
                 }
                 _ => {}

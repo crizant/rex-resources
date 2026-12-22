@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_REFRESH_MS: u64 = 1000;
+pub const DEFAULT_REFRESH_MS: u64 = 2000;
 pub const MIN_REFRESH_MS: u64 = 250;
 pub const DEFAULT_TOPOLOGY_MS: u64 = 3000;
 pub const MIN_TOPOLOGY_MS: u64 = 500;
@@ -228,7 +228,7 @@ USAGE:
     rex-resources [OPTIONS]
 
 OPTIONS:
-    --refresh-ms <MS>     OS sampling interval in milliseconds (default: 1000, min: 250)
+    --refresh-ms <MS>     OS sampling interval in milliseconds (default: 2000, min: 250)
     --topology-ms <MS>    Rex topology refresh interval in ms (default: 3000, min: 500)
     --rex-bin <PATH>      Path to the rex CLI executable
     --view <MODE>         Initial view: panes | tabs | sessions (default: panes)
@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn defaults_are_sensible() {
         let cfg = Config::default();
-        assert_eq!(cfg.refresh_interval_ms, 1000);
+        assert_eq!(cfg.refresh_interval_ms, 2000);
         assert_eq!(cfg.topology_interval_ms, 3000);
         assert_eq!(cfg.default_view, ViewMode::Panes);
         assert_eq!(cfg.default_sort, SortField::Cpu);

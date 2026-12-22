@@ -17,7 +17,7 @@ Panes  Tabs  Sessions  │  Rex: 2s · 3t · 4p · 9 proc · CPU 148% · RSS 1.4
                                   └─ cargo* (14305)                         143%        1.2 GiB      —
   alpha         Tab 2 (…b222)   ▸ logs                 tail -f dev   ░░░░░░ 0.2%  ░░░░░░  18 MiB      2
   beta          web             ▸ app                  node vite     █░░░░░ 4.8%  █░░░░░ 210 MiB      4
-j/k nav · Enter jump · Space tree · Tab view · c/m/n/r sort · / filter · p pause · ? help · q quit  1s · live
+j/k nav · Enter jump · Space tree · Tab view · c/m/n/r sort · / filter · p pause · ? help · q quit  2s · live
 ```
 
 When a pane's metadata fails or a snapshot is incomplete/stale, `rex-resources` marks unavailable rows as `n/a` and incomplete aggregates with `*` rather than presenting misleading totals:
@@ -25,13 +25,13 @@ When a pane's metadata fails or a snapshot is incomplete/stale, `rex-resources` 
 ```text
 Panes  Tabs  Sessions  │  Rex: 2s · 3t · 4p · 7* proc · CPU 148%* · RSS 1.4 GiB*
   alpha         Tab 2 (…b222)     broken [n/a]         (unavailable)         n/a            n/a    n/a
-⚠ terminal.process failed for block:…: denied                                          1s · partial (1)
+⚠ terminal.process failed for block:…: denied                                          2s · partial (1)
 ```
 
 ## Features
 
 - **Rex-aware attribution:** Discovers local Rex sessions, windows, tiled/floating layers, and detached terminal blocks via the official `rex` CLI and Lua control API (`session.attach_all`, `session.view`, `session.list_blocks`, `com.superlogical.terminal.process`).
-- **Event-driven persistent watcher:** Keeps one persistent `rex do --all` watcher open with cached terminal titles and debounced structural updates instead of spawning a new CLI subprocess every few seconds.
+- **Periodic batched polling:** Fetches all local sessions, windows, blocks, and terminal metadata in a single batched `rex do` call every 3 seconds (configurable) with no persistent background helper process, keeping sustained RSS around 7–8 MiB.
 - **Accurate process trees:** Builds parent-child trees using `sysinfo` on a background sampler thread, prevents double counting across overlapping subtrees (deepest/most-specific pane root wins), and guards against PID reuse using both `(pid, start_time)` tracking and executable name validation across partial/failed snapshots.
 - **Self-exclusion:** Automatically excludes its own Rex pane (`REX_BLOCK`) and its own PID subtree (including helper `rex` processes).
 - **Three views + expandable trees:** Switch between **Panes** (with visible **Tab** column), **Tabs** (aggregated by window), and **Sessions** with `Tab`, and expand any session or tab into panes and hierarchical process trees with `Space`.
@@ -136,7 +136,7 @@ Open the Rex command palette and run **Resources: Open Monitor** (action ID: `re
 | Hidden (`minimized`) | Restores the floating layer and focuses it |
 | Visible, not focused | Focuses the existing monitor (and queues `session.select` when switching from another session or tab) |
 
-While minimized, the persistent watcher skips periodic polling and the background `sysinfo` sampler pauses until the layer is restored (or receives focus again), keeping idle overhead near zero.
+While minimized, Rex's native focus reporting triggers an immediate check of the monitor's layer state; once confirmed minimized, both OS sampling and topology polling suspend completely (zero wakeups, zero `rex` subprocesses) until the layer is restored (or receives input/focus again).
 
 ## Keyboard Shortcuts & Mouse
 
@@ -151,7 +151,7 @@ While minimized, the persistent watcher skips periodic polling and the backgroun
 | `n` | Sort by name |
 | `r` | Reverse sort order |
 | `/` | Enter live filter mode (`Enter` keep, `Esc` clear) |
-| `p` | Pause or resume live refresh (stops both watcher and sampler) |
+| `p` | Pause or resume live refresh (suspends both polling and sampling) |
 | `?` | Toggle keyboard shortcuts & metrics help overlay |
 | `Esc` | Close help overlay or clear active filter |
 | `q` / `Ctrl+C` | Quit |
@@ -162,7 +162,7 @@ While minimized, the persistent watcher skips periodic polling and the backgroun
 ## CLI Options & Optional Configuration
 
 ```text
---refresh-ms <MS>     OS sampling interval in milliseconds (default: 1000, min: 250)
+--refresh-ms <MS>     OS sampling interval in milliseconds (default: 2000, min: 250)
 --topology-ms <MS>    Rex topology refresh interval in ms (default: 3000, min: 500)
 --rex-bin <PATH>      Path to the rex CLI executable
 --view <MODE>         Initial view: panes | tabs | sessions (default: panes)
@@ -176,7 +176,7 @@ Optional JSON configuration file at `$XDG_CONFIG_HOME/rex-resources/config.json`
 
 ```json
 {
-  "refresh_interval_ms": 1000,
+  "refresh_interval_ms": 2000,
   "topology_interval_ms": 3000,
   "default_view": "panes",
   "default_sort": "cpu"
@@ -199,13 +199,13 @@ Remove the `require("rex-resources")` line from `~/.config/rex/init.lua`, then r
 
 ## Architecture
 
-- `src/rex.rs`: Rex CLI discovery, shared Lua topology collector, persistent `rex do --all` NDJSON watcher with title caching and visibility-aware suspension, single-source Rust app-client ranking, and one-shot `--snapshot` / jump helpers.
+- `src/rex.rs`: Rex CLI discovery, batched single-connection `SNAPSHOT_LUA` topology polling with interruptible shutdown, single-source Rust app-client ranking, and jump helper.
 - `src/process.rs`: Targeted `sysinfo` OS sampling (CPU + RAM only) on a dedicated suspendable background thread and cycle-safe process tree construction.
 - `src/resources.rs`: Self-exclusion, authoritative PID identity retention/pruning, disjoint overlap-free PID attribution, completeness propagation (`Verified` / `Partial` / `Unavailable`), bounded warnings, and index-backed session/tab aggregation (avoiding deep cloning of pane trees).
 - `src/app.rs`: Stable-ID state management, partial-safe expansion retention, sorting, filtering, keyboard and mouse handling.
 - `src/ui.rs`: Borderless, theme-safe, 3-tier responsive Ratatui renderer with modular row/metric helpers and help overlay.
 - `src/config.rs`: Optional JSON config file and zero-dependency CLI flag parser.
-- `src/main.rs`: Panic-safe terminal guard (with focus-change events), `--snapshot` mode, and non-blocking event loop coordinating watcher and sampler workers.
+- `src/main.rs`: Panic-safe terminal guard (with focus-change events), `--snapshot` mode, and non-blocking event loop coordinating polling and sampling workers.
 - `plugin/rex-resources.lua`: Command palette action, floating layer launcher, duplicate prevention, and 4-state toggle.
 
 ## Known Limitations
@@ -213,7 +213,7 @@ Remove the `require("rex-resources")` line from `~/.config/rex/init.lua`, then r
 - macOS local Rex sessions only (remote hosts, Linux, and Windows are out of scope).
 - No process termination, historical charts, or persistent analytics in `v0.1.0`.
 - Cross-session and cross-tab GUI switching from inside the standalone TUI depends on Rex.app Remote Control permissions.
-- Uses a persistent `rex do --all` subprocess rather than a raw socket wire protocol client, because Rex does not document a public raw socket wire protocol.
+- Uses periodic batched `rex do -e ...` calls (~3s default) rather than a persistent watcher or raw socket wire protocol, trading instant push updates for ~40 MiB lower sustained RSS (Rex does not document a public raw socket wire protocol).
 - Minimizing the monitor fails if it is the only visible layer in a window; in that case the Lua toggle falls back to closing the layer.
 - `rex block ls --all --local --json` is not supported by Rex 1.0.1 (`--local` is unknown and `--json` requires `-s SESSION`); `rex-resources` queries all sessions directly through the Lua API instead.
 

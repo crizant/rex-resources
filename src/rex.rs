@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,403 +13,228 @@ use serde::{Deserialize, Serialize};
 
 const REX_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(6);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
-const WATCHER_DEBOUNCE_SEC: f64 = 0.25;
-const WATCHER_RETRY_MIN: Duration = Duration::from_secs(1);
-const WATCHER_RETRY_MAX: Duration = Duration::from_secs(5);
 pub const MAX_WARNINGS: usize = 32;
 const MACOS_APP_SUPPORT_REX: &str =
     "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex";
 
-const COLLECT_TOPOLOGY_LUA: &str = r#"
+const SNAPSHOT_LUA: &str = r#"
 local MAX_WARNINGS = 32
-local function collect_snapshot(sessions_hint, title_cache, self_block_id)
-  local warnings_out = {}
-  local overflow_warnings = 0
-  local function add_warning(msg)
-    if #warnings_out < MAX_WARNINGS then
-      warnings_out[#warnings_out + 1] = tostring(msg)
-    else
-      overflow_warnings = overflow_warnings + 1
-    end
+local warnings_out = {}
+local overflow_warnings = 0
+local function add_warning(msg)
+  if #warnings_out < MAX_WARNINGS then
+    warnings_out[#warnings_out + 1] = tostring(msg)
+  else
+    overflow_warnings = overflow_warnings + 1
   end
+end
 
-  local status, status_err = rex.call("server.status")
-  if not status then
-    add_warning("server.status failed: " .. tostring(status_err))
-  end
-  local version, version_err = rex.call("server.version")
-  if not version then
-    add_warning("server.version failed: " .. tostring(version_err))
-  end
-  local host_id = (status and status.host_id) or ""
-  local server_pid = status and status.pid or nil
-  local rex_version = (version and version.rex_version) or ""
-  local topology_complete = (status ~= nil)
+local status, status_err = rex.call("server.status")
+if not status then
+  add_warning("server.status failed: " .. tostring(status_err))
+end
+local version, version_err = rex.call("server.version")
+if not version then
+  add_warning("server.version failed: " .. tostring(version_err))
+end
+local host_id = (status and status.host_id) or ""
+local server_pid = status and status.pid or nil
+local rex_version = (version and version.rex_version) or ""
+local topology_complete = (status ~= nil)
 
-  local clients_out = {}
-  local listed_clients = rex.call("client.list", { kinds = { "app" } })
-  if listed_clients then
-    for _, c in ipairs(listed_clients.clients or {}) do
-      local info = c.info or {}
-      local principal = c.principal or {}
-      clients_out[#clients_out + 1] = {
-        client_id = c.client_id or "",
-        platform = info.platform or "",
-        transport = principal.transport or "",
-        connection_state = c.connection_state or "",
-        session_ids = c.session_ids or {},
-      }
-    end
-  end
-
-  local session_list = sessions_hint
-  if not session_list then
-    local listed_sessions, ls_err = rex.call("session.list")
-    if listed_sessions then
-      session_list = listed_sessions.sessions or {}
-    else
-      topology_complete = false
-      add_warning("session.list failed: " .. tostring(ls_err))
-      session_list = {}
-    end
-  end
-
-  local own_session_id = nil
-  local own_layer_state = nil
-  local sessions_out = {}
-
-  for _, s in ipairs(session_list) do
-    local sid = s.session_id
-    local session_partial = false
-    local view, view_err = rex.call("session.view", { session_id = sid })
-    if not view then
-      session_partial = true
-      add_warning("session.view failed for " .. tostring(sid) .. ": " .. tostring(view_err))
-    end
-    local listed, list_err = rex.call("session.list_blocks", { session_id = sid })
-    if not listed then
-      session_partial = true
-      add_warning("session.list_blocks failed for " .. tostring(sid) .. ": " .. tostring(list_err))
-    end
-    local blocks_complete = (view ~= nil and listed ~= nil)
-
-    local windows_out = {}
-    local placed_by_id = {}
-    local view_blocks = {}
-    local active_window_id = view and view.active_window_id or nil
-
-    for wi, w in ipairs((view and view.windows) or {}) do
-      local wid = w.window_id or ""
-      local wlabel = w.label or ""
-      local focused = w.focused_block_id
-      local is_active = (active_window_id ~= nil and active_window_id == wid)
-      windows_out[#windows_out + 1] = {
-        window_id = wid,
-        label = wlabel,
-        index = wi,
-        focused_block_id = focused,
-        is_active = is_active,
-      }
-      for _, layer in ipairs(w.layers or {}) do
-        local lid = layer.layer_id
-        local lkind = layer.kind
-        local lstate = layer.state
-        for _, b in ipairs(layer.blocks or {}) do
-          local bid = b.block_id
-          if bid then
-            placed_by_id[bid] = {
-              window_id = wid,
-              window_label = wlabel,
-              window_index = wi,
-              layer_id = lid,
-              layer_kind = lkind,
-              layer_state = lstate,
-              owner = b.owner,
-              is_focused = (focused ~= nil and focused == bid),
-              is_active_window = is_active,
-            }
-            view_blocks[#view_blocks + 1] = {
-              block_id = bid,
-              label = b.label or "",
-              creator_name = b.creator_name or "",
-              flavor = b.flavor or "",
-              host_id = b.host_id or "",
-              owner = b.owner,
-              placement = "placed",
-              window_id = wid,
-            }
-          end
-        end
-      end
-    end
-
-    -- Merge union of list_blocks and session.view blocks so neither partial source drops blocks.
-    local merged_blocks = {}
-    local seen_blocks = {}
-    for _, b in ipairs((listed and listed.blocks) or {}) do
-      local bid = b.block_id
-      if bid and not seen_blocks[bid] then
-        seen_blocks[bid] = true
-        merged_blocks[#merged_blocks + 1] = b
-      end
-    end
-    for _, b in ipairs(view_blocks) do
-      local bid = b.block_id
-      if bid and not seen_blocks[bid] then
-        seen_blocks[bid] = true
-        merged_blocks[#merged_blocks + 1] = b
-      end
-    end
-
-    local blocks_out = {}
-    for _, b in ipairs(merged_blocks) do
-      local bid = b.block_id
-      if bid then
-        local placed = placed_by_id[bid]
-        if self_block_id and self_block_id ~= "" and bid == self_block_id then
-          own_session_id = sid
-          own_layer_state = placed and placed.layer_state or nil
-        end
-        local bhost = b.host_id or ""
-        local is_local = (host_id == "" or bhost == "" or bhost == host_id)
-        local creator = b.creator_name or ""
-        local label = b.label or ""
-        local owner = b.owner or (placed and placed.owner) or nil
-        local proc_info = nil
-        local proc_error = nil
-        local term_title = nil
-
-        if is_local and creator == "com.superlogical.terminal" then
-          local p, perr = rex.call("com.superlogical.terminal.process", {
-            session_id = sid,
-            block_id = bid,
-            args = {},
-          })
-          if p then
-            proc_info = p
-          else
-            proc_error = tostring(perr or "terminal.process returned no data")
-            session_partial = true
-            add_warning("terminal.process failed for " .. tostring(bid) .. ": " .. proc_error)
-          end
-          if label == "" or label == "shell" then
-            if title_cache and title_cache[bid] ~= nil then
-              if title_cache[bid] ~= "" then
-                term_title = title_cache[bid]
-              end
-            else
-              local t = rex.call("com.superlogical.terminal.title", {
-                session_id = sid,
-                block_id = bid,
-                args = {},
-              })
-              local title_val = (t and t.title) or ""
-              if title_cache then
-                title_cache[bid] = title_val
-              end
-              if title_val ~= "" then
-                term_title = title_val
-              end
-            end
-          end
-        end
-
-        blocks_out[#blocks_out + 1] = {
-          block_id = bid,
-          label = label,
-          creator_name = creator,
-          flavor = b.flavor or "",
-          host_id = bhost,
-          owner = owner,
-          is_local = is_local,
-          placement = b.placement or (placed and "placed" or "detached"),
-          window_id = (placed and placed.window_id) or b.window_id,
-          window_label = placed and placed.window_label or "",
-          window_index = placed and placed.window_index or nil,
-          layer_id = placed and placed.layer_id or nil,
-          layer_kind = placed and placed.layer_kind or nil,
-          layer_state = placed and placed.layer_state or nil,
-          is_focused = (placed and placed.is_focused) or false,
-          is_active_window = (placed and placed.is_active_window) or false,
-          terminal_title = term_title,
-          process = proc_info,
-          process_error = proc_error,
-        }
-      end
-    end
-
-    sessions_out[#sessions_out + 1] = {
-      session_id = sid,
-      label = (view and view.label) or s.label or "",
-      active_window_id = active_window_id,
-      revision = (view and view.revision) or 0,
-      partial = session_partial,
-      blocks_complete = blocks_complete,
-      windows = windows_out,
-      blocks = blocks_out,
+local clients_out = {}
+local listed_clients = rex.call("client.list", { kinds = { "app" } })
+if listed_clients then
+  for _, c in ipairs(listed_clients.clients or {}) do
+    local info = c.info or {}
+    local principal = c.principal or {}
+    clients_out[#clients_out + 1] = {
+      client_id = c.client_id or "",
+      platform = info.platform or "",
+      transport = principal.transport or "",
+      connection_state = c.connection_state or "",
+      session_ids = c.session_ids or {},
     }
   end
-
-  if overflow_warnings > 0 then
-    warnings_out[#warnings_out + 1] = "... and " .. tostring(overflow_warnings) .. " more warnings"
-  end
-
-  return {
-    host_id = host_id,
-    rex_version = rex_version,
-    server_pid = server_pid,
-    topology_complete = topology_complete,
-    clients = clients_out,
-    sessions = sessions_out,
-    warnings = warnings_out,
-  }, own_session_id, own_layer_state
 end
-"#;
 
-const SNAPSHOT_LUA_TAIL: &str = r#"
 local attached, attach_err = rex.call("session.attach_all", { event_scope = "session" })
 if not attached then
   error("session.attach_all failed: " .. tostring(attach_err), 0)
 end
-local snap = collect_snapshot(attached.sessions or {}, nil, nil)
-return snap
-"#;
 
-const WATCHER_LUA_TAIL: &str = r#"
-local args = rex.args or {}
-local interval_sec = tonumber(args.interval_sec) or 3.0
-if interval_sec < 0.5 then
-  interval_sec = 0.5
-end
-local debounce_sec = tonumber(args.debounce_sec) or 0.25
-local self_block_id = args.self_block_id or ""
+local sessions_out = {}
+for _, s in ipairs(attached.sessions or {}) do
+  local sid = s.session_id
+  local session_partial = false
+  local view, view_err = rex.call("session.view", { session_id = sid })
+  if not view then
+    session_partial = true
+    add_warning("session.view failed for " .. tostring(sid) .. ": " .. tostring(view_err))
+  end
+  local listed, list_err = rex.call("session.list_blocks", { session_id = sid })
+  if not listed then
+    session_partial = true
+    add_warning("session.list_blocks failed for " .. tostring(sid) .. ": " .. tostring(list_err))
+  end
+  local blocks_complete = (view ~= nil and listed ~= nil)
 
-local attached, attach_err = rex.call("session.attach_all", { event_scope = "all" })
-if not attached then
-  error("session.attach_all failed: " .. tostring(attach_err), 0)
-end
+  local windows_out = {}
+  local placed_by_id = {}
+  local view_blocks = {}
+  local active_window_id = view and view.active_window_id or nil
 
-local title_cache = {}
-local need_attach = false
-local own_session_id = nil
-local suspended = false
-local pending_timer = nil
-
-local function emit_snapshot()
-  local sessions_hint = nil
-  if need_attach then
-    local att = rex.call("session.attach_all", { event_scope = "all" })
-    if att then
-      sessions_hint = att.sessions or {}
-      need_attach = false
+  for wi, w in ipairs((view and view.windows) or {}) do
+    local wid = w.window_id or ""
+    local wlabel = w.label or ""
+    local focused = w.focused_block_id
+    local is_active = (active_window_id ~= nil and active_window_id == wid)
+    windows_out[#windows_out + 1] = {
+      window_id = wid,
+      label = wlabel,
+      index = wi,
+      focused_block_id = focused,
+      is_active = is_active,
+    }
+    for _, layer in ipairs(w.layers or {}) do
+      local lid = layer.layer_id
+      local lkind = layer.kind
+      local lstate = layer.state
+      for _, b in ipairs(layer.blocks or {}) do
+        local bid = b.block_id
+        if bid then
+          placed_by_id[bid] = {
+            window_id = wid,
+            window_label = wlabel,
+            window_index = wi,
+            layer_id = lid,
+            layer_kind = lkind,
+            layer_state = lstate,
+            owner = b.owner,
+            is_focused = (focused ~= nil and focused == bid),
+            is_active_window = is_active,
+          }
+          view_blocks[#view_blocks + 1] = {
+            block_id = bid,
+            label = b.label or "",
+            creator_name = b.creator_name or "",
+            flavor = b.flavor or "",
+            host_id = b.host_id or "",
+            owner = b.owner,
+            placement = "placed",
+            window_id = wid,
+          }
+        end
+      end
     end
   end
-  local snap, found_sid, found_state = collect_snapshot(sessions_hint, title_cache, self_block_id)
-  if found_sid then
-    own_session_id = found_sid
-  end
-  local was_suspended = suspended
-  suspended = (found_state == "minimized")
-  -- Avoid waking the monitor while it remains hidden; emit immediately on restore.
-  if was_suspended and suspended then
-    return
-  end
-  local encoded, enc_err = rex.json.encode(snap)
-  if not encoded then
-    error("rex.json.encode failed: " .. tostring(enc_err), 0)
-  end
-  io.write(encoded .. "\n")
-  io.stdout:flush()
-end
 
-local function schedule_emit()
-  if pending_timer and pending_timer:active() then
-    return
-  end
-  pending_timer = rex.after(debounce_sec, function()
-    pending_timer = nil
-    emit_snapshot()
-  end)
-end
-
--- Initial emit immediately after attaching.
-local init_snap, init_sid, init_state = collect_snapshot(attached.sessions or {}, title_cache, self_block_id)
-own_session_id = init_sid
-suspended = (init_state == "minimized")
-local init_encoded, init_enc_err = rex.json.encode(init_snap)
-if not init_encoded then
-  error("rex.json.encode failed: " .. tostring(init_enc_err), 0)
-end
-io.write(init_encoded .. "\n")
-io.stdout:flush()
-
-rex.on("terminal.title_changed", function(ctx, ev)
-  if ctx and ctx.block_id then
-    title_cache[ctx.block_id] = (ev and ev.title) or ""
-  end
-end)
-
-rex.on("block_closed", function(ctx, ev)
-  local bid = (ev and ev.block_id) or (ctx and ctx.block_id)
-  if bid then
-    title_cache[bid] = nil
-  end
-  if not suspended then
-    schedule_emit()
-  end
-end)
-
-rex.on("session_created", function()
-  need_attach = true
-  if not suspended then
-    schedule_emit()
-  end
-end)
-
-rex.on("session_destroyed", function(_ctx, ev)
-  if ev and ev.session_id and ev.session_id == own_session_id then
-    own_session_id = nil
-    suspended = false
-  end
-  if not suspended then
-    schedule_emit()
-  end
-end)
-
-rex.on("session_view_changed", function(ctx)
-  if suspended then
-    if own_session_id and ctx and ctx.session_id == own_session_id then
-      schedule_emit()
+  -- Merge union of list_blocks and session.view blocks so neither partial source drops blocks.
+  local merged_blocks = {}
+  local seen_blocks = {}
+  for _, b in ipairs((listed and listed.blocks) or {}) do
+    local bid = b.block_id
+    if bid and not seen_blocks[bid] then
+      seen_blocks[bid] = true
+      merged_blocks[#merged_blocks + 1] = b
     end
-    return
   end
-  schedule_emit()
-end)
-
-for _, evt in ipairs({
-  "window_created",
-  "window_closed",
-  "window_label_changed",
-  "active_window_changed",
-  "block_created",
-  "session_label_changed",
-  "client_joined",
-  "client_left",
-  "client_changed",
-}) do
-  rex.on(evt, function()
-    if not suspended then
-      schedule_emit()
+  for _, b in ipairs(view_blocks) do
+    local bid = b.block_id
+    if bid and not seen_blocks[bid] then
+      seen_blocks[bid] = true
+      merged_blocks[#merged_blocks + 1] = b
     end
-  end)
+  end
+
+  local blocks_out = {}
+  for _, b in ipairs(merged_blocks) do
+    local bid = b.block_id
+    if bid then
+      local placed = placed_by_id[bid]
+      local bhost = b.host_id or ""
+      local is_local = (host_id == "" or bhost == "" or bhost == host_id)
+      local creator = b.creator_name or ""
+      local label = b.label or ""
+      local owner = b.owner or (placed and placed.owner) or nil
+      local proc_info = nil
+      local proc_error = nil
+      local term_title = nil
+
+      if is_local and creator == "com.superlogical.terminal" then
+        local p, perr = rex.call("com.superlogical.terminal.process", {
+          session_id = sid,
+          block_id = bid,
+          args = {},
+        })
+        if p then
+          proc_info = p
+        else
+          proc_error = tostring(perr or "terminal.process returned no data")
+          session_partial = true
+          add_warning("terminal.process failed for " .. tostring(bid) .. ": " .. proc_error)
+        end
+        if label == "" or label == "shell" then
+          local t = rex.call("com.superlogical.terminal.title", {
+            session_id = sid,
+            block_id = bid,
+            args = {},
+          })
+          if t and t.title and t.title ~= "" then
+            term_title = t.title
+          end
+        end
+      end
+
+      blocks_out[#blocks_out + 1] = {
+        block_id = bid,
+        label = label,
+        creator_name = creator,
+        flavor = b.flavor or "",
+        host_id = bhost,
+        owner = owner,
+        is_local = is_local,
+        placement = b.placement or (placed and "placed" or "detached"),
+        window_id = (placed and placed.window_id) or b.window_id,
+        window_label = placed and placed.window_label or "",
+        window_index = placed and placed.window_index or nil,
+        layer_id = placed and placed.layer_id or nil,
+        layer_kind = placed and placed.layer_kind or nil,
+        layer_state = placed and placed.layer_state or nil,
+        is_focused = (placed and placed.is_focused) or false,
+        is_active_window = (placed and placed.is_active_window) or false,
+        terminal_title = term_title,
+        process = proc_info,
+        process_error = proc_error,
+      }
+    end
+  end
+
+  sessions_out[#sessions_out + 1] = {
+    session_id = sid,
+    label = (view and view.label) or s.label or "",
+    active_window_id = active_window_id,
+    revision = (view and view.revision) or 0,
+    partial = session_partial,
+    blocks_complete = blocks_complete,
+    windows = windows_out,
+    blocks = blocks_out,
+  }
 end
 
-rex.every(interval_sec, function()
-  if suspended then
-    return
-  end
-  emit_snapshot()
-end)
+if overflow_warnings > 0 then
+  warnings_out[#warnings_out + 1] = "... and " .. tostring(overflow_warnings) .. " more warnings"
+end
+
+return {
+  host_id = host_id,
+  rex_version = rex_version,
+  server_pid = server_pid,
+  topology_complete = topology_complete,
+  clients = clients_out,
+  sessions = sessions_out,
+  warnings = warnings_out,
+}
 "#;
 
 const JUMP_LUA: &str = r#"
@@ -530,14 +355,6 @@ return {
   switch_note = switch_note,
 }
 "#;
-
-fn snapshot_lua() -> String {
-    format!("{COLLECT_TOPOLOGY_LUA}\n{SNAPSHOT_LUA_TAIL}")
-}
-
-fn watcher_lua() -> String {
-    format!("{COLLECT_TOPOLOGY_LUA}\n{WATCHER_LUA_TAIL}")
-}
 
 /// Accepts JSON arrays `[...]`, empty objects `{}` (produced by Lua's empty
 /// tables via `rex do`), and `null`.
@@ -900,8 +717,7 @@ pub fn parse_jump_json(json: &str) -> Result<JumpOutcome, String> {
 }
 
 pub fn fetch_snapshot(rex_bin: &Path, shutdown: &AtomicBool) -> Result<RexSnapshot, String> {
-    let lua = snapshot_lua();
-    let output = run_rex_do(rex_bin, &lua, None, shutdown)?;
+    let output = run_rex_do(rex_bin, SNAPSHOT_LUA, None, shutdown)?;
     parse_snapshot_json(&output)
 }
 
@@ -1004,7 +820,7 @@ fn wait_interruptible(
 pub enum RexCommand {
     RefreshNow,
     Jump(Box<JumpRequest>),
-    SetPaused(bool),
+    SetSuspended(bool),
     Shutdown,
 }
 
@@ -1021,11 +837,7 @@ pub struct RexWorker {
 }
 
 impl RexWorker {
-    pub fn spawn(
-        rex_bin_override: Option<PathBuf>,
-        topology_interval: Duration,
-        self_block_id: Option<String>,
-    ) -> Self {
+    pub fn spawn(rex_bin_override: Option<PathBuf>, topology_interval: Duration) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1037,7 +849,6 @@ impl RexWorker {
                 worker_loop(
                     rex_bin_override,
                     topology_interval,
-                    self_block_id,
                     cmd_rx,
                     evt_tx,
                     worker_shutdown,
@@ -1076,157 +887,6 @@ impl Drop for RexWorker {
     }
 }
 
-enum WatcherMsg {
-    Snapshot(Result<RexSnapshot, String>),
-    Closed(String),
-}
-
-struct WatcherProcess {
-    child: Child,
-    msg_rx: Receiver<WatcherMsg>,
-    stdout_handle: Option<JoinHandle<()>>,
-    stderr_handle: Option<JoinHandle<String>>,
-}
-
-impl WatcherProcess {
-    fn spawn(
-        rex_bin: &Path,
-        watcher_script: &str,
-        topology_interval: Duration,
-        self_block_id: Option<&str>,
-    ) -> Result<Self, String> {
-        let args_json = serde_json::json!({
-            "interval_sec": topology_interval.as_secs_f64(),
-            "debounce_sec": WATCHER_DEBOUNCE_SEC,
-            "self_block_id": self_block_id.unwrap_or(""),
-        })
-        .to_string();
-
-        let mut cmd = Command::new(rex_bin);
-        cmd.args([
-            "--autostart=false",
-            "--timeout",
-            "5s",
-            "do",
-            "--all",
-            "-e",
-            watcher_script,
-            "--args",
-            &args_json,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("failed to start rex watcher {}: {err}", rex_bin.display()))?;
-
-        let (msg_tx, msg_rx) = mpsc::channel();
-        let stdout_handle = child.stdout.take().map(|stdout| {
-            let tx = msg_tx.clone();
-            thread::Builder::new()
-                .name("rex-watcher-out".to_string())
-                .spawn(move || {
-                    let mut reader = BufReader::new(stdout);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line) {
-                            Ok(0) => {
-                                let _ = tx.send(WatcherMsg::Closed(
-                                    "rex watcher closed stdout".to_string(),
-                                ));
-                                break;
-                            }
-                            Ok(_) => {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() || !trimmed.starts_with('{') {
-                                    continue;
-                                }
-                                let parsed = parse_snapshot_json(trimmed);
-                                if tx.send(WatcherMsg::Snapshot(parsed)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = tx.send(WatcherMsg::Closed(format!(
-                                    "rex watcher read error: {err}"
-                                )));
-                                break;
-                            }
-                        }
-                    }
-                })
-                .expect("failed to spawn rex-watcher-out thread")
-        });
-
-        let stderr_handle = child.stderr.take().map(|mut stderr| {
-            thread::Builder::new()
-                .name("rex-watcher-err".to_string())
-                .spawn(move || {
-                    let mut buf = [0u8; 1024];
-                    let mut captured = Vec::new();
-                    loop {
-                        match stderr.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                // Keep stderr bounded so a noisy server cannot grow memory unboundedly.
-                                if captured.len() < 4096 {
-                                    let room = 4096 - captured.len();
-                                    captured.extend_from_slice(&buf[..n.min(room)]);
-                                }
-                            }
-                        }
-                    }
-                    String::from_utf8_lossy(&captured).into_owned()
-                })
-                .expect("failed to spawn rex-watcher-err thread")
-        });
-
-        Ok(Self {
-            child,
-            msg_rx,
-            stdout_handle,
-            stderr_handle,
-        })
-    }
-
-    fn try_recv(&self) -> Result<WatcherMsg, mpsc::TryRecvError> {
-        self.msg_rx.try_recv()
-    }
-
-    fn stop_and_last_error(&mut self) -> Option<String> {
-        let _ = self.child.kill();
-        let status = self.child.wait().ok();
-        if let Some(h) = self.stdout_handle.take() {
-            let _ = h.join();
-        }
-        let stderr = self
-            .stderr_handle
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let first_line = stderr
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with("listening:"));
-        if let Some(line) = first_line {
-            Some(line.to_string())
-        } else {
-            status
-                .filter(|s| !s.success())
-                .map(|s| format!("rex watcher exited with status {s}"))
-        }
-    }
-}
-
-impl Drop for WatcherProcess {
-    fn drop(&mut self) {
-        let _ = self.stop_and_last_error();
-    }
-}
-
 fn resolve_cached_bin(
     cached_bin: &mut Option<PathBuf>,
     override_path: Option<&Path>,
@@ -1243,130 +903,54 @@ fn resolve_cached_bin(
 fn worker_loop(
     rex_bin_override: Option<PathBuf>,
     topology_interval: Duration,
-    self_block_id: Option<String>,
     cmd_rx: Receiver<RexCommand>,
     evt_tx: Sender<RexEvent>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let watcher_script = watcher_lua();
     let mut cached_bin = resolve_rex_bin(rex_bin_override.as_deref());
     let mut cached_clients: Vec<RexClientCandidate> = Vec::new();
-    let mut watcher: Option<WatcherProcess> = None;
-    let mut paused = false;
-    let mut retry_delay = WATCHER_RETRY_MIN;
-    let mut next_spawn = Instant::now();
+    let mut suspended = false;
+    let mut next_refresh = Instant::now();
 
     while !shutdown.load(Ordering::SeqCst) {
-        if !paused && watcher.is_none() && Instant::now() >= next_spawn {
-            match resolve_cached_bin(&mut cached_bin, rex_bin_override.as_deref()) {
-                Some(ref path) => match WatcherProcess::spawn(
-                    path,
-                    &watcher_script,
-                    topology_interval,
-                    self_block_id.as_deref(),
-                ) {
-                    Ok(proc) => {
-                        watcher = Some(proc);
-                    }
-                    Err(err) => {
-                        if evt_tx.send(RexEvent::Topology(Err(err))).is_err() {
-                            break;
-                        }
-                        next_spawn = Instant::now() + retry_delay;
-                        retry_delay = (retry_delay * 2).min(WATCHER_RETRY_MAX);
-                    }
-                },
-                None => {
-                    if evt_tx
-                        .send(RexEvent::Topology(Err(
-                            "rex CLI not found (set --rex-bin or REX_BIN)".to_string(),
-                        )))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    next_spawn = Instant::now() + retry_delay;
-                    retry_delay = (retry_delay * 2).min(WATCHER_RETRY_MAX);
-                }
-            }
-        }
-
-        let mut watcher_failed: Option<String> = None;
-        if let Some(w) = watcher.as_mut() {
-            loop {
-                match w.try_recv() {
-                    Ok(WatcherMsg::Snapshot(Ok(snap))) => {
-                        retry_delay = WATCHER_RETRY_MIN;
-                        cached_clients.clone_from(&snap.clients);
-                        if evt_tx.send(RexEvent::Topology(Ok(snap))).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(WatcherMsg::Snapshot(Err(err))) => {
-                        if evt_tx.send(RexEvent::Topology(Err(err))).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(WatcherMsg::Closed(reason)) => {
-                        watcher_failed = w.stop_and_last_error().or(Some(reason));
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        watcher_failed = w
-                            .stop_and_last_error()
-                            .or_else(|| Some("rex watcher disconnected".to_string()));
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(err) = watcher_failed {
-            watcher = None;
+        if !suspended && Instant::now() >= next_refresh {
+            let result = match resolve_cached_bin(&mut cached_bin, rex_bin_override.as_deref()) {
+                Some(ref path) => fetch_snapshot(path, &shutdown),
+                None => Err("rex CLI not found (set --rex-bin or REX_BIN)".to_string()),
+            };
             if shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            if evt_tx.send(RexEvent::Topology(Err(err))).is_err() {
+            if let Ok(ref snap) = result {
+                cached_clients.clone_from(&snap.clients);
+            }
+            if evt_tx.send(RexEvent::Topology(result)).is_err() {
                 break;
             }
-            next_spawn = Instant::now() + retry_delay;
-            retry_delay = (retry_delay * 2).min(WATCHER_RETRY_MAX);
+            next_refresh = Instant::now() + topology_interval;
         }
 
-        let recv_result = if paused {
+        let recv_result = if suspended {
             match cmd_rx.recv() {
                 Ok(cmd) => Ok(cmd),
                 Err(_) => Err(RecvTimeoutError::Disconnected),
             }
         } else {
-            let wait_timeout = if watcher.is_some() {
-                Duration::from_millis(50)
-            } else {
-                next_spawn
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(100))
-            };
-            cmd_rx.recv_timeout(wait_timeout)
+            let wait = next_refresh.saturating_duration_since(Instant::now());
+            cmd_rx.recv_timeout(wait)
         };
 
         match recv_result {
             Ok(RexCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(RexCommand::SetPaused(p)) => {
-                paused = p;
-                if paused {
-                    if let Some(mut w) = watcher.take() {
-                        let _ = w.stop_and_last_error();
-                    }
-                } else {
-                    retry_delay = WATCHER_RETRY_MIN;
-                    next_spawn = Instant::now();
+            Ok(RexCommand::SetSuspended(flag)) => {
+                if suspended && !flag {
+                    next_refresh = Instant::now();
                 }
+                suspended = flag;
             }
             Ok(RexCommand::RefreshNow) => {
-                if !paused && watcher.is_none() {
-                    retry_delay = WATCHER_RETRY_MIN;
-                    next_spawn = Instant::now();
+                if !suspended {
+                    next_refresh = Instant::now();
                 }
             }
             Ok(RexCommand::Jump(mut req)) => {
@@ -1388,10 +972,6 @@ fn worker_loop(
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-    }
-
-    if let Some(mut w) = watcher.take() {
-        let _ = w.stop_and_last_error();
     }
 }
 
