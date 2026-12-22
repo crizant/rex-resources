@@ -2,7 +2,7 @@ use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -825,7 +825,10 @@ pub enum RexCommand {
 }
 
 pub enum RexEvent {
-    Topology(Result<RexSnapshot, String>),
+    Topology {
+        generation: u64,
+        result: Result<RexSnapshot, String>,
+    },
     JumpDone(Result<JumpOutcome, String>),
 }
 
@@ -837,7 +840,11 @@ pub struct RexWorker {
 }
 
 impl RexWorker {
-    pub fn spawn(rex_bin_override: Option<PathBuf>, topology_interval: Duration) -> Self {
+    pub fn spawn(
+        rex_bin_override: Option<PathBuf>,
+        topology_interval: Duration,
+        visibility_gen: Arc<AtomicU64>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -849,6 +856,7 @@ impl RexWorker {
                 worker_loop(
                     rex_bin_override,
                     topology_interval,
+                    visibility_gen,
                     cmd_rx,
                     evt_tx,
                     worker_shutdown,
@@ -903,6 +911,7 @@ fn resolve_cached_bin(
 fn worker_loop(
     rex_bin_override: Option<PathBuf>,
     topology_interval: Duration,
+    visibility_gen: Arc<AtomicU64>,
     cmd_rx: Receiver<RexCommand>,
     evt_tx: Sender<RexEvent>,
     shutdown: Arc<AtomicBool>,
@@ -914,6 +923,7 @@ fn worker_loop(
 
     while !shutdown.load(Ordering::SeqCst) {
         if !suspended && Instant::now() >= next_refresh {
+            let generation = visibility_gen.load(Ordering::SeqCst);
             let result = match resolve_cached_bin(&mut cached_bin, rex_bin_override.as_deref()) {
                 Some(ref path) => fetch_snapshot(path, &shutdown),
                 None => Err("rex CLI not found (set --rex-bin or REX_BIN)".to_string()),
@@ -924,7 +934,10 @@ fn worker_loop(
             if let Ok(ref snap) = result {
                 cached_clients.clone_from(&snap.clients);
             }
-            if evt_tx.send(RexEvent::Topology(result)).is_err() {
+            if evt_tx
+                .send(RexEvent::Topology { generation, result })
+                .is_err()
+            {
                 break;
             }
             next_refresh = Instant::now() + topology_interval;

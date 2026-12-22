@@ -136,7 +136,7 @@ Open the Rex command palette and run **Resources: Open Monitor** (action ID: `re
 | Hidden (`minimized`) | Restores the floating layer and focuses it |
 | Visible, not focused | Focuses the existing monitor (and queues `session.select` when switching from another session or tab) |
 
-While minimized, Rex's native focus reporting triggers an immediate check of the monitor's layer state; once confirmed minimized, both OS sampling and topology polling suspend completely (zero wakeups, zero `rex` subprocesses) until the layer is restored (or receives input/focus again).
+While minimized, Rex's native focus reporting triggers an immediate check of the monitor's layer state; once confirmed minimized, both OS sampling and topology polling suspend completely (zero background sampling, zero topology polls, and zero `rex` subprocesses) while the UI thread waits for terminal input or focus events to resume immediately on restore.
 
 ## Keyboard Shortcuts & Mouse
 
