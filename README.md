@@ -8,25 +8,7 @@ Instead of showing a generic system-wide process list, `rex-resources` maps OS p
 
 ## Preview
 
-```text
-rex-resources · macbook-pro  CPU ██░░░░ 28.4% (10c)  Mem ███░░░ 16.0G/32.0G
-Panes  Tabs  Sessions  │  Rex: 2s · 3t · 4p · 9 proc · CPU 148% · RSS 1.4 GiB
-  SESSION       TAB             PANE                   PROCESS              CPU       RSS  PROCS
-❯ alpha         editor          ▾ ● api-server         cargo test    ██████ 143%  ████░░ 1.2 GiB      3
-                                  ├─ zsh (14210)                           0.1%        6.2 MiB      —
-                                  └─ cargo* (14305)                         143%        1.2 GiB      —
-  alpha         Tab 2 (…b222)   ▸ logs                 tail -f dev   ░░░░░░ 0.2%  ░░░░░░  18 MiB      2
-  beta          web             ▸ app                  node vite     █░░░░░ 4.8%  █░░░░░ 210 MiB      4
-j/k nav · Enter jump · Space tree · Tab view · c/m/n/r sort · / filter · p pause · ? help · q quit  2s · live
-```
-
-When a pane's metadata fails or a snapshot is incomplete/stale, `rex-resources` marks unavailable rows as `n/a` and incomplete aggregates with `*` rather than presenting misleading totals:
-
-```text
-Panes  Tabs  Sessions  │  Rex: 2s · 3t · 4p · 7* proc · CPU 148%* · RSS 1.4 GiB*
-  alpha         Tab 2 (…b222)     broken [n/a]         (unavailable)         n/a            n/a    n/a
-⚠ terminal.process failed for block:…: denied                                          2s · partial (1)
-```
+![Demo of rex-resources monitoring Rex panes, tabs, and sessions](demo.gif)
 
 ## Features
 
