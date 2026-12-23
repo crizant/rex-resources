@@ -64,7 +64,7 @@ jobs:
             local pkg="rex-resources-${VERSION}-macos-${arch}"
             mkdir -p "dist/${pkg}"
             cp "target/${target}/release/rex-resources" "dist/${pkg}/"
-            cp plugin/rex-resources.lua README.md LICENSE "dist/${pkg}/"
+            cp plugin/rex-resources.lua README.md LICENSE demo.gif "dist/${pkg}/"
             tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
             rm -rf "dist/${pkg}"
           }
